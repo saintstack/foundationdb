@@ -1592,6 +1592,7 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 	PromiseStream<RelocateData> dataTransferComplete(self->dataTransferComplete);
 	PromiseStream<RelocateData> relocationComplete(self->relocationComplete);
 	bool signalledTransferComplete = false;
+	bool fetchComplete = false;
 	// Source transfer completion is shared across retries, while each attempt registers new destination work.
 	bool ownsDestBusyness = false;
 	bool retryAfterDestinationTeamFailure = false;
@@ -2275,7 +2276,7 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 			try {
 				while (true) {
 					Future<Void> dataMovementFuture =
-					    signalledTransferComplete ? Never() : dataMovementComplete.getFuture();
+					    signalledTransferComplete || fetchComplete ? Never() : dataMovementComplete.getFuture();
 					auto res = co_await race(doMoveKeys, pollHealth, dataMovementFuture);
 					if (res.index() == 0) {
 						if (!extraIds.empty()) {
@@ -2365,7 +2366,8 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 						                 : delay(SERVER_KNOBS->HEALTH_POLL_TIME, TaskPriority::DataDistributionLaunch);
 					} else if (res.index() == 2) {
 						self->fetchKeysComplete.insert(rd);
-						if (!signalledTransferComplete) {
+						fetchComplete = true;
+						if (!signalledTransferComplete && !SERVER_KNOBS->DD_HOLD_BUSYNESS_UNTIL_COMPLETE) {
 							signalledTransferComplete = true;
 							self->dataTransferComplete.send(rd);
 							ownsDestBusyness = false;

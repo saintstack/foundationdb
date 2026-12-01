@@ -365,6 +365,7 @@ public:
 	int DD_MOVE_KEYS_PARALLELISM;
 	double DD_TEST_FINISH_COMMIT_DELAY; // test only: stall the shard-encoded finish commit this long
 	int DD_TEST_MAX_INFLIGHT; // test only: SevError when more relocations than this are in flight (0 = off)
+	bool DD_HOLD_BUSYNESS_UNTIL_COMPLETE; // keep a move's busyness slots until it completes, not when its fetch ends
 	int DD_FETCH_SOURCE_PARALLELISM;
 	int DD_MERGE_LIMIT;
 	double DD_SHARD_METRICS_TIMEOUT;
