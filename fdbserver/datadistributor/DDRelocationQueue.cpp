@@ -1172,6 +1172,15 @@ void DDQueue::launchQueuedWork(std::set<RelocateData, std::greater<RelocateData>
 			throw dd_config_changed();
 		}
 
+		// The finish stage is a shared resource that busyness does not cover: do not start more moves while
+		// the ones already fetched wait for it. The skipped move stays queued; processCompletedRelocations
+		// relaunches queued work once the pile drops below the cap.
+		if (SERVER_KNOBS->DD_MAX_FETCHED_UNFINISHED > 0 && !rd.isRestore() &&
+		    fetchKeysComplete.size() >= SERVER_KNOBS->DD_MAX_FETCHED_UNFINISHED) {
+			launchBlockedByFinishCap = true;
+			continue;
+		}
+
 		// If having a bulk load task overlapping the rd range,
 		// attach bulk load task to the input rd if rd is not a data move
 		// for unhealthy. Make the bulk load task visible on the global task map
@@ -3131,6 +3140,17 @@ struct DDQueueImpl {
 				TraceEvent("RelocationCompleteBatchDrain", state->self->distributorId)
 				    .suppressFor(1.0)
 				    .detail("Drained", drained + 1);
+			}
+			if (state->self->launchBlockedByFinishCap &&
+			    state->self->fetchKeysComplete.size() < SERVER_KNOBS->DD_MAX_FETCHED_UNFINISHED) {
+				state->self->launchBlockedByFinishCap = false;
+				bool wasEmpty = state->serversToLaunchFrom.empty();
+				for (auto const& [serverId, serverQueue] : state->self->queue) {
+					state->serversToLaunchFrom.insert(serverId);
+				}
+				if (wasEmpty && !state->serversToLaunchFrom.empty()) {
+					scheduleQueuedServerWork(state);
+				}
 			}
 			validate(state);
 		}

@@ -48,8 +48,10 @@ struct HarnessParams {
 	double fetchSeconds = 10.0; // mean time for a destination to fetch one shard
 	int finishConcurrency = 15; // moves the finish stage commits at once
 	double finishSeconds = 1.0; // service time of one finish commit
+	double stormKnee = 0; // if > 0, a commit takes finishSeconds * (1 + waiting / stormKnee) (0 = no feedback)
 	double timeoutSeconds = 40000.0;
 	bool holdBusyness = false; // DD_HOLD_BUSYNESS_UNTIL_COMPLETE
+	int maxFetchedUnfinished = 0; // DD_MAX_FETCHED_UNFINISHED
 };
 
 struct HarnessResult {
@@ -58,6 +60,8 @@ struct HarnessResult {
 	int peakQueued = 0;
 	int completed = 0;
 	double elapsed = 0;
+	double sumInFlight = 0, sumFetchedUnfinished = 0; // summed over the samples taken while moves remain
+	int samples = 0;
 };
 
 Key shardKey(int i) {
@@ -248,7 +252,11 @@ private:
 		co_await self->finishStage.take();
 		FlowLock::Releaser releaser(self->finishStage);
 		c->finishWaiting--;
-		co_await delay(c->p.finishSeconds);
+		double service = c->p.finishSeconds;
+		if (c->p.stormKnee > 0) {
+			service *= 1.0 + c->finishWaiting / c->p.stormKnee;
+		}
+		co_await delay(service);
 
 		int shard = c->shardOf(range);
 		for (int t = 0; t < c->teams.size(); t++) {
@@ -292,6 +300,11 @@ Future<Void> sample(FakeCluster* cluster, DDQueue* queue, HarnessResult* result)
 		result->peakInFlight = std::max<int>(result->peakInFlight, queue->activeRelocations);
 		result->peakFetchedUnfinished = std::max<int>(result->peakFetchedUnfinished, queue->fetchKeysComplete.size());
 		result->peakQueued = std::max<int>(result->peakQueued, queue->queuedRelocations);
+		if (cluster->completed < cluster->p.numMoves) {
+			result->sumInFlight += queue->activeRelocations;
+			result->sumFetchedUnfinished += queue->fetchKeysComplete.size();
+			result->samples++;
+		}
 	}
 }
 
@@ -300,6 +313,7 @@ Future<HarnessResult> runHarness(HarnessParams p) {
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->SHARD_ENCODE_LOCATION_METADATA = false;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->ENABLE_DD_PHYSICAL_SHARD = false;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_HOLD_BUSYNESS_UNTIL_COMPLETE = p.holdBusyness;
+	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_MAX_FETCHED_UNFINISHED = p.maxFetchedUnfinished;
 
 	FakeCluster cluster(p);
 	Reference<FakeTxnProcessor> txn = makeReference<FakeTxnProcessor>(&cluster);
@@ -377,9 +391,10 @@ Future<HarnessResult> runHarness(HarnessParams p) {
 
 void report(char const* name, HarnessParams const& p, HarnessResult const& r) {
 	std::cout << name << ": servers=" << p.numServers << " moves=" << p.numMoves << " fetch=" << p.fetchSeconds
-	          << "s hold=" << p.holdBusyness << " finishConcurrency=" << p.finishConcurrency << " finish=" << p.finishSeconds << "s -> completed "
+	          << "s hold=" << p.holdBusyness << " knee=" << p.stormKnee << " cap=" << p.maxFetchedUnfinished << " finishConcurrency=" << p.finishConcurrency << " finish=" << p.finishSeconds << "s -> completed "
 	          << r.completed << " in " << r.elapsed << " simulated s; peak InFlight " << r.peakInFlight
-	          << ", peak fetched-but-unfinished " << r.peakFetchedUnfinished << ", peak queued " << r.peakQueued
+	          << ", peak fetched-but-unfinished " << r.peakFetchedUnfinished << ", peak queued " << r.peakQueued << ", mean InFlight " << (r.samples ? r.sumInFlight / r.samples : 0)
+	          << ", mean fetched-but-unfinished " << (r.samples ? r.sumFetchedUnfinished / r.samples : 0)
 	          << "\n";
 }
 
@@ -433,4 +448,25 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Scale/SlowFinishHold") {
 	HarnessResult r = co_await runHarness(p);
 	report("Scale/SlowFinishHold", p, r);
 	ASSERT_EQ(r.completed, p.numMoves);
+}
+
+// The finish stage slows as more moves wait for it, as the finish transaction did under load.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Scale/Storm") {
+	for (bool hold : { false, true }) {
+		HarnessParams p = scaleParams(1.0, hold);
+		p.stormKnee = 100;
+		HarnessResult r = co_await runHarness(p);
+		report(hold ? "Scale/Storm/Hold" : "Scale/Storm", p, r);
+	}
+}
+
+// Staged variants under the storm: cap the fetched-but-unfinished pile, with and without holding slots.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Scale/StormCap") {
+	for (int variant = 0; variant < 4; variant++) {
+		HarnessParams p = scaleParams(1.0, variant & 1);
+		p.stormKnee = 100;
+		p.maxFetchedUnfinished = variant < 2 ? 30 : 100;
+		HarnessResult r = co_await runHarness(p);
+		report("Scale/StormCap", p, r);
+	}
 }

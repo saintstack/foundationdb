@@ -255,6 +255,7 @@ public:
 	int activeRelocations;
 	int queuedRelocations;
 	int pendingGateRelocations; // forwarded by pipelineGateActor but not yet consumed by DDQueue
+	bool launchBlockedByFinishCap = false; // a launch was skipped because DD_MAX_FETCHED_UNFINISHED was reached
 	int64_t bytesWritten;
 	int teamSize;
 	int singleRegionTeamSize;
