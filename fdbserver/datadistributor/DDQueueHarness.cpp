@@ -20,11 +20,15 @@
 
 // Scale harness for DDQueue: the real queue, busyness accounting and relocator run against a fake
 // IDDTxnProcessor and a fake team provider. Data movement is a latency model: a fetch delay, after which
-// the destination reports the data fetched, then a finish stage with limited capacity.
+// the destination reports the data fetched, then a finish stage with limited capacity. With shardEncoded
+// the fake persists a record per started move, and restartAt tears the queue down and brings up a new one
+// that resumes the persisted moves, as a DD restart does.
 
 #include <algorithm>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <set>
 #include <vector>
 
 #include "DataDistribution.h"
@@ -44,6 +48,7 @@ struct HarnessParams {
 	int teamSize = 3;
 	int numMoves = 2000;
 	int excludedServers = 10; // moves go to teams built only from servers at or after this index
+	int destPool = 0; // if > 0, destinations come only from this many servers after the excluded ones
 	int64_t shardBytes = 250000000;
 	double fetchSeconds = 10.0; // mean time for a destination to fetch one shard
 	int finishConcurrency = 15; // moves the finish stage commits at once
@@ -52,6 +57,9 @@ struct HarnessParams {
 	double timeoutSeconds = 40000.0;
 	bool holdBusyness = false; // DD_HOLD_BUSYNESS_UNTIL_COMPLETE
 	int maxFetchedUnfinished = 0; // DD_MAX_FETCHED_UNFINISHED
+	bool shardEncoded = false; // persist a record per started move; required for restartAt
+	double restartAt = 0; // > 0: replace the queue with a new one at this simulated time
+	double replaceInterval = 30.0; // after a restart, how often cancelled shards are asked for again
 };
 
 struct HarnessResult {
@@ -62,6 +70,11 @@ struct HarnessResult {
 	double elapsed = 0;
 	double sumInFlight = 0, sumFetchedUnfinished = 0; // summed over the samples taken while moves remain
 	int samples = 0;
+	int persistedAtRestart = 0;
+	int completedAtRestart = 0;
+	int cancelsAfterRestart = 0;
+	int peakInFlightAfterRestart = 0;
+	double elapsedAfterRestart = 0;
 };
 
 Key shardKey(int i) {
@@ -113,17 +126,31 @@ public:
 	std::string getTeamID() const override { return ids.empty() ? "" : ids.front().shortString(); }
 };
 
+// A started shard-encoded move as it would sit in the dataMoves system keys.
+struct PersistedMove {
+	int shard;
+	int srcTeam;
+	int destTeam;
+	double fetchDoneAt;
+};
+
 // Servers are numbered 0..numServers-1; team t is servers t .. t+teamSize-1 (mod numServers). Shard i starts on a
 // team that contains at least one excluded server, so every move has somewhere to go.
 struct FakeCluster : NonCopyable {
 	HarnessParams p;
 	std::vector<UID> servers;
 	std::vector<Reference<FakeTeam>> teams;
+	std::map<std::vector<UID>, int> teamBySortedIds;
 	std::vector<int> shardTeam;
+	std::vector<char> shardDone;
 	std::map<Key, int> shardIndex;
-	std::vector<StorageMetrics> shardMetrics;
+	std::map<UID, PersistedMove> persisted;
+	std::set<int> cancelledShards;
 	int completed = 0;
 	int finishWaiting = 0;
+	int cleanUps = 0;
+	bool restarted = false;
+	DDQueue* liveQueue = nullptr;
 
 	explicit FakeCluster(HarnessParams p) : p(p) {
 		for (int s = 0; s < p.numServers; s++) {
@@ -135,9 +162,12 @@ struct FakeCluster : NonCopyable {
 				ids.push_back(servers[(t + k) % p.numServers]);
 			}
 			teams.push_back(makeReference<FakeTeam>(ids));
+			std::sort(ids.begin(), ids.end());
+			teamBySortedIds[ids] = t;
 		}
 		for (int i = 0; i < p.numMoves; i++) {
 			shardTeam.push_back(i % std::max(1, p.excludedServers));
+			shardDone.push_back(0);
 			shardIndex[shardKey(i)] = i;
 		}
 	}
@@ -150,9 +180,16 @@ struct FakeCluster : NonCopyable {
 		return it->second;
 	}
 
+	int teamIndexOf(std::vector<UID> ids) const {
+		std::sort(ids.begin(), ids.end());
+		auto it = teamBySortedIds.find(ids);
+		return it == teamBySortedIds.end() ? -1 : it->second;
+	}
+
 	// A team made only of servers that are not excluded and that shares nothing with `avoid`.
 	Reference<FakeTeam> pickDestination(std::vector<UID> const& avoid) const {
-		int span = p.numServers - p.excludedServers - p.teamSize;
+		int pool = p.destPool > 0 ? p.destPool : p.numServers - p.excludedServers;
+		int span = pool - p.teamSize;
 		ASSERT(span > 0);
 		for (int tries = 0; tries < 1000; tries++) {
 			int t = p.excludedServers + deterministicRandom()->randomInt(0, span);
@@ -169,6 +206,12 @@ struct FakeCluster : NonCopyable {
 	}
 };
 
+struct WaitCounter {
+	int* counter;
+	explicit WaitCounter(int* counter) : counter(counter) { ++*counter; }
+	~WaitCounter() { --*counter; }
+};
+
 class FakeTxnProcessor final : public IDDTxnProcessor {
 	FakeCluster* cluster;
 	FlowLock finishStage;
@@ -177,7 +220,7 @@ public:
 	explicit FakeTxnProcessor(FakeCluster* cluster) : cluster(cluster), finishStage(cluster->p.finishConcurrency) {}
 
 	Database context() const override {
-		ASSERT(false); // only the shard-encoded and bulk-load paths reach this; the harness runs neither
+		ASSERT(false); // only the bulk-load path still reaches this; the harness does not run it
 		return Database();
 	}
 
@@ -189,6 +232,15 @@ public:
 	}
 
 	Future<Void> moveKeys(const MoveKeysParams& params) override { return runMove(this, params); }
+
+	Future<Void> cleanUpDataMove(UID dataMoveId,
+	                             MoveKeysLock,
+	                             FlowLock*,
+	                             KeyRange,
+	                             const DDEnabledState*,
+	                             Optional<PromiseStream<Future<Void>>>) override {
+		return runCleanUp(cluster, dataMoveId);
+	}
 
 	Future<std::pair<Optional<StorageMetrics>, int>> waitStorageMetrics(KeyRange const&,
 	                                                                    StorageMetrics const&,
@@ -242,38 +294,69 @@ public:
 	}
 
 private:
+	static Future<Void> runCleanUp(FakeCluster* c, UID dataMoveId) {
+		c->cleanUps++;
+		auto it = c->persisted.find(dataMoveId);
+		if (it != c->persisted.end()) {
+			c->cancelledShards.insert(it->second.shard);
+			c->persisted.erase(it);
+		}
+		co_await delay(0.05);
+	}
+
 	static Future<Void> runMove(FakeTxnProcessor* self, MoveKeysParams params) {
 		FakeCluster* c = self->cluster;
 		KeyRange range = params.keys.present() ? params.keys.get() : params.ranges.get().front();
-		co_await delay(c->p.fetchSeconds * (0.5 + deterministicRandom()->random01()));
+		int shard = c->shardOf(range);
+		int destTeam = c->teamIndexOf(params.destinationTeam);
+
+		double fetchDoneAt = now() + c->p.fetchSeconds * (0.5 + deterministicRandom()->random01());
+		bool persist = c->p.shardEncoded && params.dataMoveId.isValid() && params.dataMoveId != anonymousShardId;
+		if (persist) {
+			auto it = c->persisted.find(params.dataMoveId);
+			if (it != c->persisted.end()) {
+				fetchDoneAt = it->second.fetchDoneAt; // a resumed move: the storage servers kept fetching
+			} else {
+				c->persisted[params.dataMoveId] = PersistedMove{ shard, c->shardTeam[shard], destTeam, fetchDoneAt };
+			}
+		}
+		co_await delay(std::max(0.0, fetchDoneAt - now()));
 		params.dataMovementComplete.send(Void());
 
-		c->finishWaiting++;
-		co_await self->finishStage.take();
+		{
+			WaitCounter waiting(&c->finishWaiting);
+			co_await self->finishStage.take();
+		}
 		FlowLock::Releaser releaser(self->finishStage);
-		c->finishWaiting--;
 		double service = c->p.finishSeconds;
 		if (c->p.stormKnee > 0) {
 			service *= 1.0 + c->finishWaiting / c->p.stormKnee;
 		}
 		co_await delay(service);
 
-		int shard = c->shardOf(range);
-		for (int t = 0; t < c->teams.size(); t++) {
-			if (c->teams[t]->getServerIDs() == params.destinationTeam) {
-				c->shardTeam[shard] = t;
-				break;
-			}
+		if (destTeam >= 0) {
+			c->shardTeam[shard] = destTeam;
 		}
-		c->completed++;
+		if (persist) {
+			c->persisted.erase(params.dataMoveId);
+		}
+		if (!c->shardDone[shard]) {
+			c->shardDone[shard] = 1;
+			c->completed++;
+		}
 	}
 };
 
 Future<Void> serveTeamRequests(FakeCluster* cluster, FutureStream<GetTeamRequest> requests) {
 	while (true) {
 		GetTeamRequest req = co_await requests;
-		std::vector<UID> avoid = req.src;
-		Reference<FakeTeam> team = cluster->pickDestination(avoid);
+		Reference<FakeTeam> team;
+		if (req.findTeamByServers) {
+			int t = cluster->teamIndexOf(req.src);
+			team = t >= 0 ? cluster->teams[t] : makeReference<FakeTeam>(req.src);
+		} else {
+			team = cluster->pickDestination(req.src);
+		}
 		req.reply.send(std::make_pair(Optional<Reference<IDataDistributionTeam>>(team), false));
 	}
 }
@@ -294,12 +377,19 @@ Future<Void> serveAverageShardBytes(FakeCluster* cluster, FutureStream<Promise<i
 	}
 }
 
-Future<Void> sample(FakeCluster* cluster, DDQueue* queue, HarnessResult* result) {
+Future<Void> sample(FakeCluster* cluster, HarnessResult* result) {
 	while (true) {
 		co_await delay(1.0);
+		DDQueue* queue = cluster->liveQueue;
+		if (queue == nullptr) {
+			continue;
+		}
 		result->peakInFlight = std::max<int>(result->peakInFlight, queue->activeRelocations);
 		result->peakFetchedUnfinished = std::max<int>(result->peakFetchedUnfinished, queue->fetchKeysComplete.size());
 		result->peakQueued = std::max<int>(result->peakQueued, queue->queuedRelocations);
+		if (cluster->restarted) {
+			result->peakInFlightAfterRestart = std::max<int>(result->peakInFlightAfterRestart, queue->activeRelocations);
+		}
 		if (cluster->completed < cluster->p.numMoves) {
 			result->sumInFlight += queue->activeRelocations;
 			result->sumFetchedUnfinished += queue->fetchKeysComplete.size();
@@ -308,80 +398,166 @@ Future<Void> sample(FakeCluster* cluster, DDQueue* queue, HarnessResult* result)
 	}
 }
 
+// One DD lifetime: a queue, the streams it uses, and the actors that serve it.
+struct Incarnation : NonCopyable {
+	UID ddId = deterministicRandom()->randomUniqueID();
+	MoveKeysLock lock;
+	PromiseStream<GetTeamRequest> getTeam;
+	std::vector<TeamCollectionInterface> teamCollections;
+	Reference<ShardsAffectedByTeamFailure> shardsAffected = makeReference<ShardsAffectedByTeamFailure>();
+	PromiseStream<Promise<int64_t>> averageShardBytes;
+	PromiseStream<RelocateShard> relocations;
+	FutureStream<RelocateShard> relocationsIn = relocations.getFuture();
+	PromiseStream<GetMetricsRequest> shardMetrics;
+	PromiseStream<GetTopKMetricsRequest> topKMetrics;
+	PromiseStream<Promise<int>> unhealthyCount;
+	DDEnabledState ddEnabledState;
+	Reference<AsyncVar<bool>> processingUnhealthy = makeReference<AsyncVar<bool>>(false);
+	Reference<AsyncVar<bool>> processingWiggle = makeReference<AsyncVar<bool>>(false);
+	Reference<DDQueue> queue;
+	std::vector<Future<Void>> actors;
+	Future<Void> running;
+	FakeCluster* cluster;
+
+	Incarnation(FakeCluster* cluster, Reference<FakeTxnProcessor> txn) : cluster(cluster) {
+		HarnessParams const& p = cluster->p;
+		teamCollections.resize(1);
+		teamCollections[0].getTeam = getTeam;
+		auto physicalShards = makeReference<PhysicalShardCollection>(txn);
+		auto bulkLoadTasks = makeReference<BulkLoadTaskCollection>(ddId);
+		int teamSize = p.teamSize;
+		int singleRegionTeamSize = p.teamSize;
+
+		for (int i = 0; i < p.numMoves; i++) {
+			if (cluster->shardDone[i]) {
+				// Finished shards keep their current team.
+			}
+			KeyRange range(KeyRangeRef(shardKey(i), shardKey(i + 1)));
+			shardsAffected->defineShard(range);
+			shardsAffected->moveShard(range,
+			                          std::vector<ShardsAffectedByTeamFailure::Team>{
+			                              ShardsAffectedByTeamFailure::Team(cluster->serversOf(i), true) });
+			shardsAffected->finishMove(range);
+		}
+
+		DDQueueInitParams params{ ddId,
+			                      lock,
+			                      txn,
+			                      teamCollections,
+			                      shardsAffected,
+			                      physicalShards,
+			                      bulkLoadTasks,
+			                      averageShardBytes,
+			                      teamSize,
+			                      singleRegionTeamSize,
+			                      relocations,
+			                      relocationsIn,
+			                      shardMetrics,
+			                      topKMetrics };
+		queue = makeReference<DDQueue>(params);
+		actors.push_back(serveTeamRequests(cluster, getTeam.getFuture()));
+		actors.push_back(serveShardMetrics(cluster, shardMetrics.getFuture()));
+		actors.push_back(serveAverageShardBytes(cluster, averageShardBytes.getFuture()));
+		running = DDQueue::run(queue, processingUnhealthy, processingWiggle, unhealthyCount.getFuture(), &ddEnabledState);
+		cluster->liveQueue = queue.getPtr();
+	}
+
+	~Incarnation() { cluster->liveQueue = nullptr; }
+
+	void requestMove(int shard) {
+		relocations.send(RelocateShard(KeyRangeRef(shardKey(shard), shardKey(shard + 1)),
+		                               DataMovementReason::TEAM_UNHEALTHY,
+		                               RelocateReason::OTHER));
+	}
+
+	// What resumeFromDataMoves does with each persisted move: register it with the team-failure tracker, then
+	// hand the queue a restored RelocateShard.
+	void resume(UID dataMoveId, PersistedMove const& m) {
+		KeyRange range(KeyRangeRef(shardKey(m.shard), shardKey(m.shard + 1)));
+		std::vector<UID> src = cluster->teams[m.srcTeam]->getServerIDs();
+		std::vector<UID> dest = cluster->teams[m.destTeam]->getServerIDs();
+		DataMoveMetaData meta(dataMoveId, range);
+		meta.setPhase(DataMoveMetaData::Running);
+		meta.src.insert(src.begin(), src.end());
+		meta.dest.insert(dest.begin(), dest.end());
+		auto dataMove = std::make_shared<DataMove>(meta, true);
+		dataMove->primarySrc = src;
+		dataMove->primaryDest = dest;
+		std::sort(dataMove->primarySrc.begin(), dataMove->primarySrc.end());
+		std::sort(dataMove->primaryDest.begin(), dataMove->primaryDest.end());
+
+		RelocateShard rs(range, DataMovementReason::RECOVER_MOVE, RelocateReason::OTHER);
+		rs.dataMoveId = dataMoveId;
+		rs.dataMove = dataMove;
+		shardsAffected->moveShard(range, { ShardsAffectedByTeamFailure::Team(dataMove->primaryDest, true) });
+		relocations.send(rs);
+	}
+};
+
+// Placement asks again for shards whose resumed move was cancelled.
+Future<Void> replaceCancelled(FakeCluster* cluster, Incarnation* inc) {
+	while (true) {
+		co_await delay(cluster->p.replaceInterval);
+		std::set<int> again;
+		again.swap(cluster->cancelledShards);
+		for (int shard : again) {
+			if (!cluster->shardDone[shard]) {
+				inc->requestMove(shard);
+			}
+		}
+	}
+}
+
 Future<HarnessResult> runHarness(HarnessParams p) {
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_MAX_PIPELINE_MOVES = std::numeric_limits<int>::max();
-	const_cast<ServerKnobs*>(SERVER_KNOBS)->SHARD_ENCODE_LOCATION_METADATA = false;
+	const_cast<ServerKnobs*>(SERVER_KNOBS)->SHARD_ENCODE_LOCATION_METADATA = p.shardEncoded;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->ENABLE_DD_PHYSICAL_SHARD = false;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_HOLD_BUSYNESS_UNTIL_COMPLETE = p.holdBusyness;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_MAX_FETCHED_UNFINISHED = p.maxFetchedUnfinished;
 
 	FakeCluster cluster(p);
 	Reference<FakeTxnProcessor> txn = makeReference<FakeTxnProcessor>(&cluster);
-
-	UID ddId(7, 7);
-	MoveKeysLock lock;
-	PromiseStream<GetTeamRequest> getTeam;
-	std::vector<TeamCollectionInterface> teamCollections(1);
-	teamCollections[0].getTeam = getTeam;
-	auto shardsAffected = makeReference<ShardsAffectedByTeamFailure>();
-	auto physicalShards = makeReference<PhysicalShardCollection>(txn);
-	auto bulkLoadTasks = makeReference<BulkLoadTaskCollection>(ddId);
-	PromiseStream<Promise<int64_t>> averageShardBytes;
-	PromiseStream<RelocateShard> relocations;
-	FutureStream<RelocateShard> relocationsIn = relocations.getFuture();
-	PromiseStream<GetMetricsRequest> shardMetrics;
-	PromiseStream<GetTopKMetricsRequest> topKMetrics;
-	int teamSize = p.teamSize;
-	int singleRegionTeamSize = p.teamSize;
-
-	for (int i = 0; i < p.numMoves; i++) {
-		KeyRange range(KeyRangeRef(shardKey(i), shardKey(i + 1)));
-		std::vector<ShardsAffectedByTeamFailure::Team> src = { ShardsAffectedByTeamFailure::Team(
-			cluster.serversOf(i), true) };
-		shardsAffected->defineShard(range);
-		shardsAffected->moveShard(range, src);
-		shardsAffected->finishMove(range);
-	}
-
-	DDQueueInitParams params{ ddId,
-		                      lock,
-		                      txn,
-		                      teamCollections,
-		                      shardsAffected,
-		                      physicalShards,
-		                      bulkLoadTasks,
-		                      averageShardBytes,
-		                      teamSize,
-		                      singleRegionTeamSize,
-		                      relocations,
-		                      relocationsIn,
-		                      shardMetrics,
-		                      topKMetrics };
-	Reference<DDQueue> queue = makeReference<DDQueue>(params);
-	DDEnabledState ddEnabledState;
-	auto processingUnhealthy = makeReference<AsyncVar<bool>>(false);
-	auto processingWiggle = makeReference<AsyncVar<bool>>(false);
-	PromiseStream<Promise<int>> unhealthyCount;
-
 	HarnessResult result;
-	std::vector<Future<Void>> actors;
-	actors.push_back(serveTeamRequests(&cluster, getTeam.getFuture()));
-	actors.push_back(serveShardMetrics(&cluster, shardMetrics.getFuture()));
-	actors.push_back(serveAverageShardBytes(&cluster, averageShardBytes.getFuture()));
-	actors.push_back(sample(&cluster, queue.getPtr(), &result));
-	Future<Void> running =
-	    DDQueue::run(queue, processingUnhealthy, processingWiggle, unhealthyCount.getFuture(), &ddEnabledState);
+	Future<Void> sampler = sample(&cluster, &result);
 
+	std::unique_ptr<Incarnation> inc = std::make_unique<Incarnation>(&cluster, txn);
 	double start = now();
 	for (int i = 0; i < p.numMoves; i++) {
-		relocations.send(RelocateShard(
-		    KeyRangeRef(shardKey(i), shardKey(i + 1)), DataMovementReason::TEAM_UNHEALTHY, RelocateReason::OTHER));
+		inc->requestMove(i);
 	}
 
-	while (cluster.completed < p.numMoves && now() - start < p.timeoutSeconds) {
-		auto r = co_await race(running, delay(5.0));
-		if (r.index() == 0) {
-			break;
+	if (p.restartAt > 0) {
+		co_await delay(p.restartAt);
+		// The DD dies: its queue and relocators vanish, the persisted moves and the fetching storage servers stay.
+		inc.reset();
+		co_await delay(1.0);
+		cluster.restarted = true;
+		result.completedAtRestart = cluster.completed;
+		result.persistedAtRestart = cluster.persisted.size();
+		int cleanUpsAtRestart = cluster.cleanUps;
+		double restartedAt = now();
+
+		inc = std::make_unique<Incarnation>(&cluster, txn);
+		std::set<int> resumed;
+		std::vector<std::pair<UID, PersistedMove>> toResume(cluster.persisted.begin(), cluster.persisted.end());
+		for (auto const& [id, m] : toResume) {
+			inc->resume(id, m);
+			resumed.insert(m.shard);
+		}
+		for (int i = 0; i < p.numMoves; i++) {
+			if (!cluster.shardDone[i] && !resumed.count(i)) {
+				inc->requestMove(i);
+			}
+		}
+		Future<Void> replacing = replaceCancelled(&cluster, inc.get());
+		while (cluster.completed < p.numMoves && now() - start < p.timeoutSeconds) {
+			co_await delay(5.0);
+		}
+		result.cancelsAfterRestart = cluster.cleanUps - cleanUpsAtRestart;
+		result.elapsedAfterRestart = now() - restartedAt;
+	} else {
+		while (cluster.completed < p.numMoves && now() - start < p.timeoutSeconds) {
+			co_await delay(5.0);
 		}
 	}
 	result.completed = cluster.completed;
@@ -391,11 +567,35 @@ Future<HarnessResult> runHarness(HarnessParams p) {
 
 void report(char const* name, HarnessParams const& p, HarnessResult const& r) {
 	std::cout << name << ": servers=" << p.numServers << " moves=" << p.numMoves << " fetch=" << p.fetchSeconds
-	          << "s hold=" << p.holdBusyness << " knee=" << p.stormKnee << " cap=" << p.maxFetchedUnfinished << " finishConcurrency=" << p.finishConcurrency << " finish=" << p.finishSeconds << "s -> completed "
+	          << "s hold=" << p.holdBusyness << " knee=" << p.stormKnee << " cap=" << p.maxFetchedUnfinished
+	          << " finishConcurrency=" << p.finishConcurrency << " finish=" << p.finishSeconds << "s -> completed "
 	          << r.completed << " in " << r.elapsed << " simulated s; peak InFlight " << r.peakInFlight
-	          << ", peak fetched-but-unfinished " << r.peakFetchedUnfinished << ", peak queued " << r.peakQueued << ", mean InFlight " << (r.samples ? r.sumInFlight / r.samples : 0)
-	          << ", mean fetched-but-unfinished " << (r.samples ? r.sumFetchedUnfinished / r.samples : 0)
-	          << "\n";
+	          << ", peak fetched-but-unfinished " << r.peakFetchedUnfinished << ", peak queued " << r.peakQueued
+	          << ", mean InFlight " << (r.samples ? r.sumInFlight / r.samples : 0) << ", mean fetched-but-unfinished "
+	          << (r.samples ? r.sumFetchedUnfinished / r.samples : 0);
+	if (p.restartAt > 0) {
+		std::cout << " | restart at " << p.restartAt << "s: done " << r.completedAtRestart << ", persisted "
+		          << r.persistedAtRestart << ", cancelled after restart " << r.cancelsAfterRestart
+		          << ", peak InFlight after " << r.peakInFlightAfterRestart << ", took " << r.elapsedAfterRestart
+		          << "s more";
+	}
+	std::cout << "\n";
+}
+
+// The 4,000-server cases emit enough trace lines together to hit flow's per-process line cap, so they only run
+// when DD_QUEUE_HARNESS_SCALE is set in the environment.
+bool scaleCasesEnabled() {
+	return getenv("DD_QUEUE_HARNESS_SCALE") != nullptr;
+}
+
+HarnessParams scaleParams(double finishSeconds, bool hold = false) {
+	HarnessParams p;
+	p.numServers = 4000;
+	p.numMoves = 20000;
+	p.excludedServers = 200;
+	p.finishSeconds = finishSeconds;
+	p.holdBusyness = hold;
+	return p;
 }
 
 } // namespace
@@ -410,19 +610,10 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Smoke") {
 	ASSERT_EQ(r.completed, p.numMoves);
 }
 
-namespace {
-HarnessParams scaleParams(double finishSeconds, bool hold = false) {
-	HarnessParams p;
-	p.holdBusyness = hold;
-	p.numServers = 4000;
-	p.numMoves = 20000;
-	p.excludedServers = 200;
-	p.finishSeconds = finishSeconds;
-	return p;
-}
-} // namespace
-
 TEST_CASE("/DataDistribution/DDQueue/Harness/Scale/HealthyFinish") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
 	HarnessParams p = scaleParams(0.2);
 	HarnessResult r = co_await runHarness(p);
 	report("Scale/HealthyFinish", p, r);
@@ -430,6 +621,9 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Scale/HealthyFinish") {
 }
 
 TEST_CASE("/DataDistribution/DDQueue/Harness/Scale/SlowFinish") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
 	HarnessParams p = scaleParams(5.0);
 	HarnessResult r = co_await runHarness(p);
 	report("Scale/SlowFinish", p, r);
@@ -437,6 +631,9 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Scale/SlowFinish") {
 }
 
 TEST_CASE("/DataDistribution/DDQueue/Harness/Scale/HealthyFinishHold") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
 	HarnessParams p = scaleParams(0.2, true);
 	HarnessResult r = co_await runHarness(p);
 	report("Scale/HealthyFinishHold", p, r);
@@ -444,6 +641,9 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Scale/HealthyFinishHold") {
 }
 
 TEST_CASE("/DataDistribution/DDQueue/Harness/Scale/SlowFinishHold") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
 	HarnessParams p = scaleParams(5.0, true);
 	HarnessResult r = co_await runHarness(p);
 	report("Scale/SlowFinishHold", p, r);
@@ -452,6 +652,9 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Scale/SlowFinishHold") {
 
 // The finish stage slows as more moves wait for it, as the finish transaction did under load.
 TEST_CASE("/DataDistribution/DDQueue/Harness/Scale/Storm") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
 	for (bool hold : { false, true }) {
 		HarnessParams p = scaleParams(1.0, hold);
 		p.stormKnee = 100;
@@ -462,11 +665,46 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Scale/Storm") {
 
 // Staged variants under the storm: cap the fetched-but-unfinished pile, with and without holding slots.
 TEST_CASE("/DataDistribution/DDQueue/Harness/Scale/StormCap") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
 	for (int variant = 0; variant < 4; variant++) {
 		HarnessParams p = scaleParams(1.0, variant & 1);
 		p.stormKnee = 100;
 		p.maxFetchedUnfinished = variant < 2 ? 30 : 100;
 		HarnessResult r = co_await runHarness(p);
 		report("Scale/StormCap", p, r);
+	}
+}
+
+// A shard-encoded run on a small cluster, with a DD restart part-way through.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Restart/Smoke") {
+	HarnessParams p;
+	p.numServers = 60;
+	p.numMoves = 200;
+	p.excludedServers = 6;
+	p.shardEncoded = true;
+	p.restartAt = 30;
+	HarnessResult r = co_await runHarness(p);
+	report("Restart/Smoke", p, r);
+	ASSERT_EQ(r.completed, p.numMoves);
+}
+
+// A DD restart while the finish stage is slow: how many moves are persisted, and how many the new queue cancels.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Restart/Scale") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
+	for (int variant = 0; variant < 3; variant++) {
+		HarnessParams p = scaleParams(5.0, variant >= 1);
+		p.shardEncoded = true;
+		p.destPool = 800;
+		p.restartAt = 300;
+		p.maxFetchedUnfinished = variant == 2 ? 30 : 0;
+		HarnessResult r = co_await runHarness(p);
+		report(variant == 0 ? "Restart/Scale/Today"
+		                    : (variant == 1 ? "Restart/Scale/Hold" : "Restart/Scale/HoldCap30"),
+		       p,
+		       r);
 	}
 }
