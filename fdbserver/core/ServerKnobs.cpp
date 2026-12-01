@@ -264,6 +264,7 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( ENABLE_DETAILED_TLOG_POP_TRACE,                      false ); if ( randomize && buggify() ) ENABLE_DETAILED_TLOG_POP_TRACE = true;
 	init( PEEK_BATCHING_EMPTY_MSG,                              true ); if ( randomize && buggify() ) PEEK_BATCHING_EMPTY_MSG = false;
 	init( PEEK_BATCHING_EMPTY_MSG_INTERVAL,                    0.005 ); if ( randomize && buggify() ) PEEK_BATCHING_EMPTY_MSG_INTERVAL = 0.01;
+	init( PEEK_BATCHING_WAKE_ON_TAG,                           false ); if ( randomize && buggify() ) PEEK_BATCHING_WAKE_ON_TAG = true;
 	init( POP_FROM_LOG_DELAY,                                      1 ); if ( randomize && buggify() ) POP_FROM_LOG_DELAY = 0;
 	init( TLOG_PULL_ASYNC_DATA_WARNING_TIMEOUT_SECS,             120 );
 

@@ -851,7 +851,7 @@ struct LogData : NonCopyable, public ReferenceCounted<LogData> {
 	bool shouldSpillByReference(Tag t) const { return !shouldSpillByValue(t); }
 
 	void unblockWaitingPeeks() {
-		if (SERVER_KNOBS->ENABLE_VERSION_VECTOR) {
+		if (SERVER_KNOBS->ENABLE_VERSION_VECTOR || SERVER_KNOBS->PEEK_BATCHING_WAKE_ON_TAG) {
 			for (auto& iter : waitingTags) {
 				TraceEvent("UnblockWaitingPeeks", tLogData->dbgid)
 				    .detail("LogId", logId)
@@ -1844,7 +1844,7 @@ void commitMessages(TLogData* self,
 				} else {
 					txsBytes += tagData->versionMessages.back().second.expectedSize();
 				}
-				if (SERVER_KNOBS->ENABLE_VERSION_VECTOR) {
+				if (SERVER_KNOBS->ENABLE_VERSION_VECTOR || SERVER_KNOBS->PEEK_BATCHING_WAKE_ON_TAG) {
 					auto iter = logData->waitingTags.find(tag);
 					if (iter != logData->waitingTags.end()) {
 						auto promise = iter->second;
@@ -2365,6 +2365,7 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 
 	// Run the peek logic in a loop to account for the case where there is no data to return to the caller, and we may
 	// want to wait a little bit instead of just sending back an empty message. This feature is controlled by a knob.
+	bool batchingDeadlineReached = false;
 	while (true) {
 		poppedVer = poppedVersion(logData, reqTag);
 
@@ -2611,9 +2612,28 @@ Future<Void> tLogPeekMessages(PromiseType replyPromise,
 		//   - Batching empty peek is disabled, or
 		//   - Batching empty peek interval has been reached.
 		if (waitForCommittedFrontier || replyByteLimitReached || messages.getLength() > 0 ||
-		    !SERVER_KNOBS->PEEK_BATCHING_EMPTY_MSG ||
+		    !SERVER_KNOBS->PEEK_BATCHING_EMPTY_MSG || batchingDeadlineReached ||
 		    (now() - blockStart > SERVER_KNOBS->PEEK_BATCHING_EMPTY_MSG_INTERVAL)) {
 			break;
+		}
+
+		if (SERVER_KNOBS->PEEK_BATCHING_WAKE_ON_TAG) {
+			// Wake only when this tag receives a message, not on every version advance. The registration happens
+			// with no suspension since the empty peek above, so a message for the tag cannot be missed. The peek is
+			// re-run after the deadline so that the reply's end version covers the empty versions in between.
+			// The deadline timer runs at TLogPeek so a saturated ingest loop cannot starve it.
+			Future<Void> tagWoke = logData->waitingTags[reqTag].getFuture();
+			co_await (tagWoke || delay(SERVER_KNOBS->PEEK_BATCHING_EMPTY_MSG_INTERVAL - (now() - blockStart),
+			                           TaskPriority::TLogPeek));
+			if (tagWoke.isReady()) {
+				// Let the commit that appended the message finish building its structures before reading them.
+				// TLogCommit, not a higher priority: the resumed peek queues behind the commit path instead of
+				// preempting it, and ingest runs at the same priority so it still cannot starve the peek.
+				co_await delay(0.0, TaskPriority::TLogCommit);
+			} else {
+				batchingDeadlineReached = true;
+			}
+			continue;
 		}
 
 		Version waitUntilVersion = logData->version.get() + 1;
@@ -4860,6 +4880,282 @@ TEST_CASE("/NativeCDC/TLogCommittedFrontier/Popped") {
 	co_await peek;
 	ASSERT(result.popped.present() && result.popped.get() == 101);
 	ASSERT(result.minKnownCommittedVersion == 99);
+}
+
+namespace {
+
+class PeekBatchingTestKnobs : NonCopyable {
+public:
+	PeekBatchingTestKnobs(bool wake, double interval)
+	  : versionVector(SERVER_KNOBS->ENABLE_VERSION_VECTOR), batching(SERVER_KNOBS->PEEK_BATCHING_EMPTY_MSG),
+	    batchingInterval(SERVER_KNOBS->PEEK_BATCHING_EMPTY_MSG_INTERVAL),
+	    wakeOnTag(SERVER_KNOBS->PEEK_BATCHING_WAKE_ON_TAG) {
+		auto* knobs = const_cast<ServerKnobs*>(SERVER_KNOBS);
+		knobs->ENABLE_VERSION_VECTOR = false;
+		knobs->PEEK_BATCHING_EMPTY_MSG = true;
+		knobs->PEEK_BATCHING_EMPTY_MSG_INTERVAL = interval;
+		knobs->PEEK_BATCHING_WAKE_ON_TAG = wake;
+	}
+
+	~PeekBatchingTestKnobs() {
+		auto* knobs = const_cast<ServerKnobs*>(SERVER_KNOBS);
+		knobs->ENABLE_VERSION_VECTOR = versionVector;
+		knobs->PEEK_BATCHING_EMPTY_MSG = batching;
+		knobs->PEEK_BATCHING_EMPTY_MSG_INTERVAL = batchingInterval;
+		knobs->PEEK_BATCHING_WAKE_ON_TAG = wakeOnTag;
+	}
+
+private:
+	const bool versionVector;
+	const bool batching;
+	const double batchingInterval;
+	const bool wakeOnTag;
+};
+
+// Runs tLogPeekMessages on in-memory data only, with two storage tags and the empty-peek batching loop enabled.
+class PeekBatchingFixture : NonCopyable {
+public:
+	explicit PeekBatchingFixture(bool wake, double interval = 0.3)
+	  : knobs(wake, interval), shared(deterministicRandom()->randomUniqueID(),
+	                                  deterministicRandom()->randomUniqueID(),
+	                                  nullptr,
+	                                  nullptr,
+	                                  makeReference<AsyncVar<ServerDBInfo>>(ServerDBInfo()),
+	                                  makeReference<AsyncVar<bool>>(false),
+	                                  makeReference<AsyncVar<bool>>(false),
+	                                  "",
+	                                  makeReference<AsyncVar<bool>>(false)),
+	    queue(shared.persistentQueue), logData(makeReference<LogData>(&shared,
+	                                                                  TLogInterface(LocalityData()),
+	                                                                  invalidTag,
+	                                                                  true,
+	                                                                  0,
+	                                                                  0,
+	                                                                  deterministicRandom()->randomUniqueID(),
+	                                                                  g_network->protocolVersion(),
+	                                                                  TLogSpillType::VALUE,
+	                                                                  std::vector<Tag>{ tagA(), tagB(), tagC() },
+	                                                                  "PeekBatchingTest")) {
+		logData->version.set(100);
+		logData->queueCommittedVersion.set(100);
+		logData->knownCommittedVersion = 99;
+		logData->durableKnownCommittedVersion = 99;
+		logData->minKnownCommittedVersion.advance(99);
+		logData->persistentDataVersion = 0;
+		logData->persistentDataDurableVersion = 0;
+		logData->locality = 0;
+		for (Tag tag : { tagA(), tagB(), tagC() }) {
+			logData->getTagData(tag);
+			logData->createTagData(tag, 0, NothingPersistent::True, PoppedRecently::False, UnpoppedRecovered::False);
+		}
+	}
+
+	~PeekBatchingFixture() {
+		// Only in-memory peeks run here; termination keeps LogData from touching the absent disk stores.
+		shared.terminated.send(Void());
+	}
+
+	static Tag tagA() { return Tag(0, 1); }
+	static Tag tagB() { return Tag(0, 2); }
+	static Tag tagC() { return Tag(0, 3); }
+
+	// A peek starting beyond the current version waits for the version before it enters the batching loop, so
+	// advance the version with a tag nobody peeks.
+	void prime() { commit(tagC(), 101); }
+
+	Future<Void> peek(Promise<TLogPeekReply> reply, Tag tag, Version begin = 101) {
+		return tLogPeekMessages(reply,
+		                        &shared,
+		                        logData,
+		                        begin,
+		                        tag,
+		                        false,
+		                        false,
+		                        Optional<std::pair<UID, int>>(),
+		                        Optional<Version>(),
+		                        Optional<bool>(true),
+		                        0);
+	}
+
+	// Mirrors the order pullAsyncData uses: append the message (which notifies waiting tags), then advance the version.
+	void commit(Tag tag, Version version) {
+		BinaryWriter message(AssumeVersion(g_network->protocolVersion()));
+		message << int32_t(0) << uint32_t(1) << uint16_t(1) << tag;
+		message << MutationRef(MutationRef::SetValue, "peek-key"_sr, "peek-value"_sr);
+		*reinterpret_cast<int32_t*>(message.getData()) = message.getLength() - sizeof(int32_t);
+		auto bytes = message.toValue();
+		commitMessages(&shared, logData, version, bytes.arena(), bytes);
+		logData->queueCommittedVersion.set(version);
+		logData->version.set(version);
+	}
+
+	void lock() {
+		logData->stop();
+		logData->unblockWaitingPeeks();
+	}
+
+	int64_t emptyPeeks() const { return logData->emptyPeeks.getValue(); }
+
+private:
+	PeekBatchingTestKnobs knobs;
+	TLogData shared;
+	std::unique_ptr<TLogQueue> queue;
+	Reference<LogData> logData;
+};
+
+Future<Void> testPeekWokenByOwnTag(bool wake) {
+	PeekBatchingFixture fixture(wake);
+	fixture.prime();
+	Promise<TLogPeekReply> reply;
+	Future<Void> peek = fixture.peek(reply, PeekBatchingFixture::tagA());
+	co_await delay(0.02);
+	ASSERT(!reply.getFuture().isReady());
+	fixture.commit(PeekBatchingFixture::tagA(), 102);
+	// The batching interval is 0.3 s, so a reply well inside it means the commit woke the peek.
+	TLogPeekReply result = co_await timeoutError(reply.getFuture(), 0.15);
+	co_await peek;
+	ASSERT(!result.messages.empty());
+	ASSERT(result.end == 103);
+	ASSERT(result.maxKnownVersion == 102);
+}
+
+Future<Void> testPeekReplyAtDeadline(bool wake) {
+	PeekBatchingFixture fixture(wake);
+	fixture.prime();
+	Promise<TLogPeekReply> reply;
+	double started = now();
+	Future<Void> peek = fixture.peek(reply, PeekBatchingFixture::tagA());
+	TLogPeekReply result = co_await timeoutError(reply.getFuture(), 1.0);
+	co_await peek;
+	ASSERT(now() - started >= 0.25);
+	ASSERT(result.messages.empty());
+	ASSERT(result.end == 102);
+	ASSERT(result.maxKnownVersion == 101);
+}
+
+Future<Void> testPeekIgnoresOtherTag(bool wake) {
+	PeekBatchingFixture fixture(wake, 0.2);
+	fixture.prime();
+	Promise<TLogPeekReply> reply;
+	Future<Void> peek = fixture.peek(reply, PeekBatchingFixture::tagA());
+	co_await delay(0.01);
+	for (Version version = 102; version <= 111; version++) {
+		fixture.commit(PeekBatchingFixture::tagB(), version);
+		co_await delay(0.005);
+	}
+	ASSERT(!reply.getFuture().isReady());
+	TLogPeekReply result = co_await timeoutError(reply.getFuture(), 0.5);
+	co_await peek;
+	// Nothing for this tag, but the reply's end version must cover the versions committed for other tags.
+	ASSERT(result.messages.empty());
+	ASSERT(result.end == 112);
+	ASSERT(result.maxKnownVersion == 111);
+	if (wake) {
+		// One run at the start and one at the deadline, regardless of how many versions advanced.
+		ASSERT(fixture.emptyPeeks() == 2);
+	} else {
+		// The legacy loop re-runs on every version advance.
+		ASSERT(fixture.emptyPeeks() >= 10);
+	}
+}
+
+Future<Void> testPeeksIndependentPerTag(bool wake) {
+	PeekBatchingFixture fixture(wake);
+	fixture.prime();
+	Promise<TLogPeekReply> replyA, replyB;
+	Future<Void> peekA = fixture.peek(replyA, PeekBatchingFixture::tagA());
+	Future<Void> peekB = fixture.peek(replyB, PeekBatchingFixture::tagB());
+	co_await delay(0.02);
+	fixture.commit(PeekBatchingFixture::tagA(), 102);
+	TLogPeekReply a = co_await timeoutError(replyA.getFuture(), 0.15);
+	ASSERT(!a.messages.empty());
+	ASSERT(!replyB.getFuture().isReady());
+	TLogPeekReply b = co_await timeoutError(replyB.getFuture(), 1.0);
+	co_await (peekA && peekB);
+	ASSERT(b.messages.empty());
+	ASSERT(b.end == 103);
+}
+
+Future<Void> testManyPeeksOneTag(bool wake) {
+	PeekBatchingFixture fixture(wake);
+	fixture.prime();
+	std::vector<Promise<TLogPeekReply>> replies(8);
+	std::vector<Future<Void>> peeks;
+	for (auto& reply : replies) {
+		peeks.push_back(fixture.peek(reply, PeekBatchingFixture::tagA()));
+	}
+	co_await delay(0.02);
+	fixture.commit(PeekBatchingFixture::tagA(), 102);
+	for (auto& reply : replies) {
+		TLogPeekReply result = co_await timeoutError(reply.getFuture(), 0.15);
+		ASSERT(!result.messages.empty());
+		ASSERT(result.end == 103);
+	}
+	co_await waitForAll(peeks);
+}
+
+} // namespace
+
+TEST_CASE("/TLog/PeekBatching/WakeOnTag/OwnTag") {
+	co_await testPeekWokenByOwnTag(true);
+}
+
+TEST_CASE("/TLog/PeekBatching/Legacy/OwnTag") {
+	co_await testPeekWokenByOwnTag(false);
+}
+
+TEST_CASE("/TLog/PeekBatching/WakeOnTag/ReplyAtDeadline") {
+	co_await testPeekReplyAtDeadline(true);
+}
+
+TEST_CASE("/TLog/PeekBatching/Legacy/ReplyAtDeadline") {
+	co_await testPeekReplyAtDeadline(false);
+}
+
+TEST_CASE("/TLog/PeekBatching/WakeOnTag/IgnoresOtherTag") {
+	co_await testPeekIgnoresOtherTag(true);
+}
+
+TEST_CASE("/TLog/PeekBatching/Legacy/IgnoresOtherTag") {
+	co_await testPeekIgnoresOtherTag(false);
+}
+
+TEST_CASE("/TLog/PeekBatching/WakeOnTag/IndependentPerTag") {
+	co_await testPeeksIndependentPerTag(true);
+}
+
+TEST_CASE("/TLog/PeekBatching/Legacy/IndependentPerTag") {
+	co_await testPeeksIndependentPerTag(false);
+}
+
+TEST_CASE("/TLog/PeekBatching/WakeOnTag/ManyPeeksOneTag") {
+	co_await testManyPeeksOneTag(true);
+}
+
+TEST_CASE("/TLog/PeekBatching/Legacy/ManyPeeksOneTag") {
+	co_await testManyPeeksOneTag(false);
+}
+
+static Future<Void> testHeldPeekRepliesAfterLock(bool wake) {
+	PeekBatchingFixture fixture(wake);
+	fixture.prime();
+	Promise<TLogPeekReply> reply;
+	Future<Void> peek = fixture.peek(reply, PeekBatchingFixture::tagA());
+	co_await delay(0.02);
+	ASSERT(!reply.getFuture().isReady());
+	fixture.lock();
+	// Locking wakes the waiters once but does not end the batching window; the peek still replies by its deadline.
+	TLogPeekReply result = co_await timeoutError(reply.getFuture(), 1.0);
+	co_await peek;
+	ASSERT(result.messages.empty());
+}
+
+TEST_CASE("/TLog/PeekBatching/WakeOnTag/RepliesAfterLock") {
+	co_await testHeldPeekRepliesAfterLock(true);
+}
+
+TEST_CASE("/TLog/PeekBatching/Legacy/RepliesAfterLock") {
+	co_await testHeldPeekRepliesAfterLock(false);
 }
 
 TEST_CASE("/NativeCDC/TLogPeekReplyLimit") {
