@@ -1329,6 +1329,12 @@ void DDQueue::launchQueuedWork(std::set<RelocateData, std::greater<RelocateData>
 
 			launch(rrs, busymap, singleRegionTeamSize);
 			activeRelocations++;
+			if (SERVER_KNOBS->DD_TEST_MAX_INFLIGHT > 0 && activeRelocations > SERVER_KNOBS->DD_TEST_MAX_INFLIGHT) {
+				TraceEvent(SevError, "DDTestInFlightExceedsBound", distributorId)
+				    .detail("InFlight", activeRelocations)
+				    .detail("Bound", SERVER_KNOBS->DD_TEST_MAX_INFLIGHT)
+				    .detail("FetchKeysComplete", fetchKeysComplete.size());
+			}
 			TraceEvent(SevVerbose, "InFlightRelocationChange")
 			    .detail("Launch", rrs.dataMoveId)
 			    .detail("Total", activeRelocations);

@@ -2883,6 +2883,9 @@ static Future<ReverifyShardsResult> reverifyShardsAndCommit(Transaction* tr,
 		tr->set(dataMoveKeyFor(dataMoveId), dataMoveValue(postWaitDataMove));
 	}
 
+	if (SERVER_KNOBS->DD_TEST_FINISH_COMMIT_DELAY > 0) {
+		co_await delay(SERVER_KNOBS->DD_TEST_FINISH_COMMIT_DELAY);
+	}
 	co_await tr->commit();
 	counters->committed->increment(1);
 

@@ -1,0 +1,37 @@
+# Reproduces relocation in-flight inflation when the finish commit is slow: the busyness slot is freed
+# when the fetch completes, before the move completes, so the queue keeps launching. The pipeline limit is
+# pinned unbounded so the (separate) pipeline gate cannot mask the effect. dd_test_max_inflight is the
+# test-only bound a capacity-bounded queue must stay under; it fails the run with SevError when exceeded.
+[configuration]
+storageEngineExcludeTypes = [5]
+
+[[knobs]]
+dd_max_pipeline_moves = 2147483647
+dd_test_finish_commit_delay = 3.0
+dd_test_max_inflight = 0
+shard_encode_location_metadata = true
+min_shard_bytes = 10000
+shard_bytes_per_sqrt_bytes = 0
+
+[[test]]
+testTitle = 'DDInFlightBound'
+
+    [[test.workload]]
+    testName = 'Cycle'
+    transactionsPerSecond = 5000.0
+    nodeCount = 60000
+    testDuration = 30.0
+
+    [[test.workload]]
+    testName = 'Attrition'
+    machinesToKill = 2
+    machinesToLeave = 5
+    reboot = true
+    testDuration = 30.0
+
+    [[test.workload]]
+    testName = 'Attrition'
+    machinesToKill = 2
+    machinesToLeave = 5
+    reboot = true
+    testDuration = 30.0
