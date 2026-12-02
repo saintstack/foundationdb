@@ -45,7 +45,7 @@ public:
 
 	Reference<IDDShardTracker> tracker;
 	Reference<IDDRelocationQueue> ddQueue;
-	Reference<DDTeamCollection> primaryTeamCollection, remoteTeamCollection;
+	Reference<IDDTeamCollection> primaryTeamCollection, remoteTeamCollection;
 
 	DDSharedContext();
 	~DDSharedContext();

@@ -184,8 +184,24 @@ FDB_BOOLEAN_PARAM(WaitWiggle);
 
 // send request/signal to DDTeamCollection through interface
 // call synchronous method from components outside DDTeamCollection
-struct IDDTeamCollection {
-	PromiseStream<GetTeamRequest> getTeam;
+class IDDTeamCollection : public ReferenceCounted<IDDTeamCollection> {
+public:
+	virtual size_t teamCount() const = 0;
+	virtual std::vector<UID> getRandomHealthyTeam(const UID& excludeServer) = 0;
+	virtual bool exclusionSafetyCheck(std::vector<UID>& excludeServerIDs) = 0;
+	// state and last state change timestamp
+	virtual std::pair<StorageWiggler::State, double> getStorageWigglerState() const = 0;
+	// Keeps track of servers and teams and serves requests for getRandomTeam.
+	virtual Future<Void> run(Reference<InitialDataDistribution> initData,
+	                         TeamCollectionInterface tci,
+	                         Reference<IAsyncListener<RequestStream<RecruitStorageRequest>>> recruitStorage,
+	                         DDEnabledState const& ddEnabledState) = 0;
+	// Prints a snapshot of the teams, with yields to avoid a slow task on the run loop.
+	virtual Future<Void> printSnapshotTeamsInfo() = 0;
+	// The collections of one DD, primary first, so that a region can see its peer. All must be one implementation.
+	virtual void setPeers(std::vector<IDDTeamCollection*> const& peers) = 0;
+	virtual int peerCount() const = 0;
+	virtual std::pair<StorageWiggler::State, double> peerStorageWigglerState(int peer) const = 0;
 	virtual ~IDDTeamCollection() = default;
 };
 
@@ -212,7 +228,10 @@ struct DDTeamCollectionInitParams {
 	Reference<AsyncVar<bool>> pipelineFull = makeReference<AsyncVar<bool>>(false);
 };
 
-class DDTeamCollection : public ReferenceCounted<DDTeamCollection> {
+// Builds the team collection DD runs. Which implementation to build is decided here.
+Reference<IDDTeamCollection> makeDDTeamCollection(DDTeamCollectionInitParams const& params);
+
+class DDTeamCollection : public IDDTeamCollection {
 	friend class DDTeamCollectionImpl;
 	friend class DDTeamCollectionUnitTest;
 
@@ -709,7 +728,7 @@ public:
 	explicit DDTeamCollection(DDTeamCollectionInitParams const& params);
 
 	~DDTeamCollection();
-	size_t teamCount() const { return teams.size(); }
+	size_t teamCount() const override { return teams.size(); }
 
 	void addLaggingStorageServer(Key zoneId);
 
@@ -719,7 +738,7 @@ public:
 	bool isWigglePausedServer(const UID& server) const;
 
 	// Returns a random healthy team, which does not contain excludeServer.
-	std::vector<UID> getRandomHealthyTeam(const UID& excludeServer);
+	std::vector<UID> getRandomHealthyTeam(const UID& excludeServer) override;
 
 	Future<Void> getTeam(GetTeamRequest);
 
@@ -739,12 +758,12 @@ public:
 
 	// Find size of set intersection of excludeServerIDs and serverIDs on each team and see if the leftover team is
 	// valid
-	bool exclusionSafetyCheck(std::vector<UID>& excludeServerIDs);
+	bool exclusionSafetyCheck(std::vector<UID>& excludeServerIDs) override;
 
 	bool isPrimary() const { return primary; }
 
 	// state and last state change timestamp
-	std::pair<StorageWiggler::State, double> getStorageWigglerState() const;
+	std::pair<StorageWiggler::State, double> getStorageWigglerState() const override;
 
 	UID getDistributorId() const { return distributorId; }
 
@@ -764,6 +783,17 @@ public:
 	// Take a snapshot of necessary data structures from `DDTeamCollection` and print them out with yields to avoid slow
 	// task on the run loop.
 	static Future<Void> printSnapshotTeamsInfo(Reference<DDTeamCollection> self);
+
+	Future<Void> run(Reference<InitialDataDistribution> initData,
+	                 TeamCollectionInterface tci,
+	                 Reference<IAsyncListener<RequestStream<RecruitStorageRequest>>> recruitStorage,
+	                 DDEnabledState const& ddEnabledState) override;
+	Future<Void> printSnapshotTeamsInfo() override;
+	void setPeers(std::vector<IDDTeamCollection*> const& peers) override;
+	int peerCount() const override { return teamCollections.size(); }
+	std::pair<StorageWiggler::State, double> peerStorageWigglerState(int peer) const override {
+		return teamCollections[peer]->getStorageWigglerState();
+	}
 
 	Database dbContext() const { return db->context(); }
 };

@@ -6485,6 +6485,28 @@ Future<Void> DDTeamCollection::run(Reference<DDTeamCollection> teamCollection,
 	return DDTeamCollectionImpl::run(teamCollection, initData, tci, recruitStorage, &ddEnabledState);
 }
 
+Reference<IDDTeamCollection> makeDDTeamCollection(DDTeamCollectionInitParams const& params) {
+	return makeReference<DDTeamCollection>(params);
+}
+
+Future<Void> DDTeamCollection::run(Reference<InitialDataDistribution> initData,
+                                   TeamCollectionInterface tci,
+                                   Reference<IAsyncListener<RequestStream<RecruitStorageRequest>>> recruitStorage,
+                                   DDEnabledState const& ddEnabledState) {
+	return DDTeamCollection::run(Reference<DDTeamCollection>::addRef(this), initData, tci, recruitStorage, ddEnabledState);
+}
+
+Future<Void> DDTeamCollection::printSnapshotTeamsInfo() {
+	return DDTeamCollection::printSnapshotTeamsInfo(Reference<DDTeamCollection>::addRef(this));
+}
+
+void DDTeamCollection::setPeers(std::vector<IDDTeamCollection*> const& peers) {
+	teamCollections.clear();
+	for (IDDTeamCollection* peer : peers) {
+		teamCollections.push_back(static_cast<DDTeamCollection*>(peer));
+	}
+}
+
 Future<Void> DDTeamCollection::printSnapshotTeamsInfo(Reference<DDTeamCollection> self) {
 	return DDTeamCollectionImpl::printSnapshotTeamsInfo(self);
 }
