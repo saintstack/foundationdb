@@ -25,7 +25,7 @@
 #include "ShardsAffectedByTeamFailure.h"
 #include "DDTeamCollection.h"
 
-class DDQueue;
+class IDDRelocationQueue;
 
 // The common info shared by all DD components. Normally the DD components should share the reference to the same
 // context.
@@ -44,7 +44,7 @@ public:
 	Reference<ShardsAffectedByTeamFailure> shardsAffectedByTeamFailure;
 
 	Reference<DataDistributionTracker> tracker;
-	Reference<DDQueue> ddQueue;
+	Reference<IDDRelocationQueue> ddQueue;
 	Reference<DDTeamCollection> primaryTeamCollection, remoteTeamCollection;
 
 	DDSharedContext();
