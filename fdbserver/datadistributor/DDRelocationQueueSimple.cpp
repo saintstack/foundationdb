@@ -28,11 +28,14 @@
 //  - DD_MAX_FETCHED_UNFINISHED bounds the moves that are fetched but not complete.
 //  - A restored move (one with a persisted DataMove) is queued like any other.
 //
-// Not implemented, so this must not run in a real DD: priority tiers in busyness, cancelling or preempting an
+// Priority: launches go in priority order, and slot capacity is tiered like DDQueue's busyness ledger (a move
+// counts only slots held by moves of its own or a higher tier), so an urgent repair is not starved by low-priority
+// work that already holds every slot. Not implemented, so this must not run in a real DD: cancelling or preempting an
 // in-flight relocation, splitting a queued range, bulk load, physical shards, background rebalancing, and
 // re-queueing on destination failure beyond a plain retry.
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <set>
 #include <tuple>
@@ -61,6 +64,7 @@ struct Entry {
 	bool srcKnown = false;
 	bool launching = false;
 	UID chargedSrc; // the one source server whose slot this move holds while it runs
+	int bin = 0; // priority tier: a move only competes for slots with moves of the same or a higher tier
 	std::shared_ptr<DataMove> restored;
 };
 
@@ -104,8 +108,26 @@ private:
 	std::map<UID, Entry> entries; // every request that has not completed
 	std::map<Key, UID> byBegin; // range begin -> entry, to find overlapping requests
 	std::set<std::tuple<int, double, UID>> order; // (-priority, startTime, id): launch order
-	std::map<UID, int> srcUsed, destUsed;
+	static constexpr int kBins = 10;
+	using Used = std::map<UID, std::array<int, kBins>>;
+	Used srcUsed, destUsed; // slots held per server and priority tier
+
+	static int binOf(int priority) {
+		return SERVER_KNOBS->DD_SIMPLE_QUEUE_PRIORITY_TIERS ? std::min(kBins - 1, priority / 100) : 0;
+	}
+	// Slots held on `id` by moves of tier `bin` or higher: an urgent move is not blocked by low-priority work.
+	static int heldAtOrAbove(Used const& used, UID const& id, int bin) {
+		auto it = used.find(id);
+		int n = 0;
+		if (it != used.end()) {
+			for (int b = bin; b < kBins; b++) {
+				n += it->second[b];
+			}
+		}
+		return n;
+	}
 	int fetchedUnfinished = 0;
+	int moving = 0; // placed and not yet complete
 	AsyncTrigger wake;
 	PromiseStream<Future<Void>> addActor;
 
@@ -200,7 +222,8 @@ private:
 		const int srcCap = SERVER_KNOBS->RELOCATION_PARALLELISM_PER_SOURCE_SERVER;
 		const double t = now();
 		for (auto const& key : order) {
-			if (fetchCap > 0 && fetchedUnfinished >= fetchCap) {
+			const int pile = SERVER_KNOBS->DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING ? moving : fetchedUnfinished;
+			if (fetchCap > 0 && pile >= fetchCap) {
 				break;
 			}
 			Entry& e = entries.at(std::get<2>(key));
@@ -208,12 +231,14 @@ private:
 				continue;
 			}
 			// A fetch reads from one replica, so the move holds a slot on the least busy source only.
+			const int bin = binOf(e.priority);
 			UID best = e.src.front();
-			int bestUsed = srcUsed[best];
+			int bestUsed = heldAtOrAbove(srcUsed, best, bin);
 			for (UID const& s : e.src) {
-				if (srcUsed[s] < bestUsed) {
+				int held = heldAtOrAbove(srcUsed, s, bin);
+				if (held < bestUsed) {
 					best = s;
-					bestUsed = srcUsed[s];
+					bestUsed = held;
 				}
 			}
 			if (bestUsed >= srcCap || overlapsLaunching(e.keys, e.id)) {
@@ -221,16 +246,16 @@ private:
 			}
 			e.launching = true;
 			e.chargedSrc = best;
-			srcUsed[best]++;
+			e.bin = bin;
+			srcUsed[best][bin]++;
 			addActor.send(runMove(this, e.id));
 		}
 	}
 
-	bool destinationHasRoom(std::vector<UID> const& ids) const {
+	bool destinationHasRoom(std::vector<UID> const& ids, int bin) const {
 		const int destCap = SERVER_KNOBS->RELOCATION_PARALLELISM_PER_DEST_SERVER;
 		for (UID const& d : ids) {
-			auto u = destUsed.find(d);
-			if (u != destUsed.end() && u->second >= destCap) {
+			if (heldAtOrAbove(destUsed, d, bin) >= destCap) {
 				return false;
 			}
 		}
@@ -262,11 +287,12 @@ private:
 			    co_await brokenPromiseToNever(self->teamCollections[0].getTeam.getReply(req));
 
 			if (best.first.present() && best.first.get()->isHealthy() &&
-			    self->destinationHasRoom(best.first.get()->getServerIDs())) {
+			    self->destinationHasRoom(best.first.get()->getServerIDs(), e.bin)) {
 				destIds = best.first.get()->getServerIDs();
 				placed = true;
+				self->moving++;
 				for (UID const& d : destIds) {
-					self->destUsed[d]++;
+					self->destUsed[d][e.bin]++;
 				}
 				std::vector<ShardsAffectedByTeamFailure::Team> destTeams{ ShardsAffectedByTeamFailure::Team(destIds,
 					                                                                                      true) };
@@ -333,8 +359,9 @@ private:
 			self->fetchedUnfinished--;
 		}
 		if (placed) {
+			self->moving--;
 			for (UID const& d : destIds) {
-				self->destUsed[d]--;
+				self->destUsed[d][e.bin]--;
 			}
 			if (succeeded) {
 				self->shardsAffected->finishMove(e.keys);
@@ -344,7 +371,7 @@ private:
 				                                 { ShardsAffectedByTeamFailure::Team(e.src, true) });
 			}
 		}
-		self->srcUsed[e.chargedSrc]--;
+		self->srcUsed[e.chargedSrc][e.bin]--;
 		if (error.isValid() && error.code() == error_code_actor_cancelled) {
 			throw error;
 		}

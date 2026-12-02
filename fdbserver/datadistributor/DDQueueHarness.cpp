@@ -64,6 +64,10 @@ struct HarnessParams {
 	bool restoredChecksSrc = false; // DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS
 	bool adoptRestored = false; // DD_ADOPT_RESTORED_MOVES_INTO_QUEUE
 	int queueImpl = 0; // DD_RELOCATION_QUEUE_IMPLEMENTATION
+	bool simpleTiers = true; // DD_SIMPLE_QUEUE_PRIORITY_TIERS
+	bool capCountsAll = false; // DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING
+	int urgentMoves = 0; // > 0: the last urgentMoves shards are urgent repairs requested at urgentAt, the rest rebalances
+	double urgentAt = 200;
 	double restartAt = 0; // > 0: replace the queue with a new one at this simulated time
 	double replaceInterval = 30.0; // after a restart, how often cancelled shards are asked for again
 };
@@ -84,6 +88,8 @@ struct HarnessResult {
 	int inFlightAt2s = 0, inFlightAt10s = 0; // relocators running 2 s and 10 s after the new queue starts
 	int queuedAt2s = 0;
 	int peakMoving = 0, peakMovingFetchedUnfinished = 0; // counted by the fake, so the same for any queue
+	double urgentMeanLatency = 0, urgentMaxLatency = 0; // seconds from the urgent request to the move completing
+	int urgentCompleted = 0;
 };
 
 Key shardKey(int i) {
@@ -152,6 +158,7 @@ struct FakeCluster : NonCopyable {
 	std::map<std::vector<UID>, int> teamBySortedIds;
 	std::vector<int> shardTeam;
 	std::vector<char> shardDone;
+	std::vector<double> shardDoneAt;
 	std::map<Key, int> shardIndex;
 	std::map<UID, PersistedMove> persisted;
 	std::set<int> cancelledShards;
@@ -179,6 +186,7 @@ struct FakeCluster : NonCopyable {
 		for (int i = 0; i < p.numMoves; i++) {
 			shardTeam.push_back(i % std::max(1, p.excludedServers));
 			shardDone.push_back(0);
+			shardDoneAt.push_back(-1);
 			shardIndex[shardKey(i)] = i;
 		}
 	}
@@ -356,6 +364,7 @@ private:
 		}
 		if (!c->shardDone[shard]) {
 			c->shardDone[shard] = 1;
+			c->shardDoneAt[shard] = now();
 			c->completed++;
 		}
 	}
@@ -454,6 +463,15 @@ struct Incarnation : NonCopyable {
 			                          std::vector<ShardsAffectedByTeamFailure::Team>{
 			                              ShardsAffectedByTeamFailure::Team(cluster->serversOf(i), true) });
 			shardsAffected->finishMove(range);
+			if (p.physicalShard) {
+				// What DD init does for each shard it finds: register it with a physical shard of its own.
+				physicalShards->initPhysicalShardCollection(
+				    range,
+				    std::vector<ShardsAffectedByTeamFailure::Team>{ ShardsAffectedByTeamFailure::Team(
+				        cluster->serversOf(i), true) },
+				    1000000 + i,
+				    0);
+			}
 		}
 
 		DDQueueInitParams params{ ddId,
@@ -480,10 +498,9 @@ struct Incarnation : NonCopyable {
 
 	~Incarnation() { cluster->liveQueue = nullptr; }
 
-	void requestMove(int shard) {
-		relocations.send(RelocateShard(KeyRangeRef(shardKey(shard), shardKey(shard + 1)),
-		                               DataMovementReason::TEAM_UNHEALTHY,
-		                               RelocateReason::OTHER));
+	void requestMove(int shard, DataMovementReason reason = DataMovementReason::TEAM_UNHEALTHY) {
+		relocations.send(
+		    RelocateShard(KeyRangeRef(shardKey(shard), shardKey(shard + 1)), reason, RelocateReason::OTHER));
 	}
 
 	// What resumeFromDataMoves does with each persisted move: register it with the team-failure tracker, then
@@ -525,12 +542,23 @@ Future<Void> replaceCancelled(FakeCluster* cluster, Incarnation* inc) {
 }
 
 Future<HarnessResult> runHarness(HarnessParams p) {
+	if (getenv("DD_QUEUE_HARNESS_SCALE") != nullptr) {
+		// The scale cases trace far more lines than flow allows a process by default.
+		const_cast<FlowKnobs*>(FLOW_KNOBS)->MAX_TRACE_LINES = 1000000000;
+	}
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_MAX_PIPELINE_MOVES = std::numeric_limits<int>::max();
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->SHARD_ENCODE_LOCATION_METADATA = p.shardEncoded;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->ENABLE_DD_PHYSICAL_SHARD = p.physicalShard;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS = p.restoredChecksSrc;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE = p.adoptRestored;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_RELOCATION_QUEUE_IMPLEMENTATION = p.queueImpl;
+	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_SIMPLE_QUEUE_PRIORITY_TIERS = p.simpleTiers;
+	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING = p.capCountsAll;
+	if (p.urgentMoves > 0) {
+		// Thousands of queued rebalance-priority moves would otherwise park the background rebalancers on their
+		// DataMoveLimitReached path, which polls at zero delay.
+		const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_REBALANCE_PARALLELISM = 1000000;
+	}
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_HOLD_BUSYNESS_UNTIL_COMPLETE = p.holdBusyness;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_MAX_FETCHED_UNFINISHED = p.maxFetchedUnfinished;
 
@@ -541,8 +569,10 @@ Future<HarnessResult> runHarness(HarnessParams p) {
 
 	std::unique_ptr<Incarnation> inc = std::make_unique<Incarnation>(&cluster, txn);
 	double start = now();
-	for (int i = 0; i < p.numMoves; i++) {
-		inc->requestMove(i);
+	const int lowMoves = p.numMoves - p.urgentMoves;
+	for (int i = 0; i < lowMoves; i++) {
+		inc->requestMove(i, p.urgentMoves > 0 ? DataMovementReason::REBALANCE_OVERUTILIZED_TEAM
+		                                      : DataMovementReason::TEAM_UNHEALTHY);
 	}
 
 	if (p.restartAt > 0) {
@@ -579,6 +609,30 @@ Future<HarnessResult> runHarness(HarnessParams p) {
 		}
 		result.cancelsAfterRestart = cluster.cleanUps - cleanUpsAtRestart;
 		result.elapsedAfterRestart = now() - restartedAt;
+	} else if (p.urgentMoves > 0) {
+		co_await delay(p.urgentAt);
+		double injectedAt = now();
+		for (int i = lowMoves; i < p.numMoves; i++) {
+			inc->requestMove(i, DataMovementReason::TEAM_1_LEFT);
+		}
+		auto urgentDone = [&] {
+			int n = 0;
+			for (int i = lowMoves; i < p.numMoves; i++) {
+				n += cluster.shardDone[i];
+			}
+			return n;
+		};
+		while (urgentDone() < p.urgentMoves && now() - start < p.timeoutSeconds) {
+			co_await delay(1.0);
+		}
+		result.urgentCompleted = urgentDone();
+		for (int i = lowMoves; i < p.numMoves; i++) {
+			if (cluster.shardDone[i]) {
+				double latency = cluster.shardDoneAt[i] - injectedAt;
+				result.urgentMeanLatency += latency / p.urgentMoves;
+				result.urgentMaxLatency = std::max(result.urgentMaxLatency, latency);
+			}
+		}
 	} else {
 		while (cluster.completed < p.numMoves && now() - start < p.timeoutSeconds) {
 			co_await delay(5.0);
@@ -598,6 +652,10 @@ void report(char const* name, HarnessParams const& p, HarnessResult const& r) {
 	          << ", peak fetched-but-unfinished " << r.peakFetchedUnfinished << ", peak queued " << r.peakQueued
 	          << ", mean InFlight " << (r.samples ? r.sumInFlight / r.samples : 0) << ", mean fetched-but-unfinished "
 	          << (r.samples ? r.sumFetchedUnfinished / r.samples : 0);
+	if (p.urgentMoves > 0) {
+		std::cout << " | urgent: " << r.urgentCompleted << " of " << p.urgentMoves << " done, mean latency "
+		          << r.urgentMeanLatency << "s, max " << r.urgentMaxLatency << "s";
+	}
 	if (p.restartAt > 0) {
 		std::cout << " | restart at " << p.restartAt << "s: done " << r.completedAtRestart << ", persisted "
 		          << r.persistedAtRestart << ", cancelled after restart " << r.cancelsAfterRestart
@@ -946,4 +1004,96 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Impl/Compare") {
 			report(scenario == 0 ? "Impl/Compare/SlowFinish" : (scenario == 1 ? "Impl/Compare/Storm" : "Impl/Compare/StormRestart"), p, r);
 		}
 	}
+}
+
+// Starvation: low-priority rebalances fill every slot, then urgent repairs arrive. A priority-aware queue starts
+// the repairs at once; a flat one makes them wait behind the rebalances.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Priority/Urgent") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
+	struct Variant {
+		const char* name;
+		int impl;
+		bool tiers;
+		bool hold;
+	};
+	for (Variant v : { Variant{ "DDQueue today", 0, true, false },
+	                   Variant{ "DDQueue hold", 0, true, true },
+	                   Variant{ "Simple tiers", 1, true, false },
+	                   Variant{ "Simple flat", 1, false, false } }) {
+		HarnessParams p = scaleParams(5.0, v.hold);
+		p.numMoves = 10200;
+		p.urgentMoves = 200;
+		p.queueImpl = v.impl;
+		p.simpleTiers = v.tiers;
+		p.timeoutSeconds = 6000;
+		HarnessResult r = co_await runHarness(p);
+		report(v.name, p, r);
+	}
+}
+
+// Why the simple queue is slower than DDQueue under finish feedback: sweep its cap on the fetched pile.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Impl/CapSweep") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
+	for (int cap : { 5, 10, 30, 100, 0 }) {
+		HarnessParams p = scaleParams(1.0);
+		p.stormKnee = 100;
+		p.queueImpl = 1;
+		p.maxFetchedUnfinished = cap;
+		HarnessResult r = co_await runHarness(p);
+		report("Impl/CapSweep/Simple", p, r);
+	}
+	for (int cap : { 5, 10, 100 }) {
+		HarnessParams p = scaleParams(1.0, true);
+		p.stormKnee = 100;
+		p.adoptRestored = true;
+		p.maxFetchedUnfinished = cap;
+		HarnessResult r = co_await runHarness(p);
+		report("Impl/CapSweep/DDQueue", p, r);
+	}
+}
+
+// If the cap counted every launched move, not just the fetched ones, would the simple queue keep up with DDQueue?
+TEST_CASE("/DataDistribution/DDQueue/Harness/Impl/CapAllSweep") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
+	for (int cap : { 30, 60, 100, 150, 200, 300 }) {
+		HarnessParams p = scaleParams(1.0);
+		p.stormKnee = 100;
+		p.queueImpl = 1;
+		p.capCountsAll = true;
+		p.maxFetchedUnfinished = cap;
+		HarnessResult r = co_await runHarness(p);
+		report("Impl/CapAllSweep/Simple", p, r);
+	}
+}
+
+// Physical-shard moves on, with the physical shard collection seeded the way DD init seeds it.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Physical/Smoke") {
+	HarnessParams p;
+	p.numServers = 60;
+	p.numMoves = 200;
+	p.excludedServers = 6;
+	p.shardEncoded = true;
+	p.physicalShard = true;
+	HarnessResult r = co_await runHarness(p);
+	report("Physical/Smoke", p, r);
+	ASSERT_EQ(r.completed, p.numMoves);
+}
+
+TEST_CASE("/DataDistribution/DDQueue/Harness/Physical/RestartSmoke") {
+	HarnessParams p;
+	p.numServers = 60;
+	p.numMoves = 200;
+	p.excludedServers = 6;
+	p.shardEncoded = true;
+	p.physicalShard = true;
+	p.restartAt = 30;
+	HarnessResult r = co_await runHarness(p);
+	report("Physical/RestartSmoke", p, r);
+	ASSERT_EQ(r.completed, p.numMoves);
 }

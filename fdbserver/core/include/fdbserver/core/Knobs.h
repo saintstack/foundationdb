@@ -370,6 +370,8 @@ public:
 	bool DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS; // test only: run canLaunchSrc for restored moves too
 	bool DD_ADOPT_RESTORED_MOVES_INTO_QUEUE; // queue restored moves like any other, so they wait for busyness
 	int DD_RELOCATION_QUEUE_IMPLEMENTATION; // 0: DDQueue. 1: experimental simple queue, test harness only
+	bool DD_SIMPLE_QUEUE_PRIORITY_TIERS; // simple queue only: tier slot capacity by priority (false: one flat tier)
+	bool DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING; // simple queue only: DD_MAX_FETCHED_UNFINISHED counts every launched, unfinished move
 	int DD_FETCH_SOURCE_PARALLELISM;
 	int DD_MERGE_LIMIT;
 	double DD_SHARD_METRICS_TIMEOUT;
