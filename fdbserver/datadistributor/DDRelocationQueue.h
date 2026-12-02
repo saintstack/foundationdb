@@ -130,6 +130,9 @@ struct DDQueueInitParams {
 // Builds the relocation queue DD runs. Which implementation to build is decided here.
 Reference<IDDRelocationQueue> makeDDRelocationQueue(DDQueueInitParams const& params);
 
+// The experimental second implementation, in DDRelocationQueueSimple.cpp.
+Reference<IDDRelocationQueue> makeDDSimpleRelocationQueue(DDQueueInitParams const& params);
+
 // DDQueue receives RelocateShard from any other DD components and schedules the actual movements
 class DDQueue : public IDDRelocationQueue {
 	const DDEnabledState* ddEnabledState = nullptr;

@@ -3383,6 +3383,9 @@ struct DDQueueImpl {
 };
 
 Reference<IDDRelocationQueue> makeDDRelocationQueue(DDQueueInitParams const& params) {
+	if (SERVER_KNOBS->DD_RELOCATION_QUEUE_IMPLEMENTATION == 1) {
+		return makeDDSimpleRelocationQueue(params);
+	}
 	return makeReference<DDQueue>(params);
 }
 

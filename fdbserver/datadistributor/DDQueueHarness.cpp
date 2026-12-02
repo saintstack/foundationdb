@@ -63,6 +63,7 @@ struct HarnessParams {
 	bool physicalShard = false; // ENABLE_DD_PHYSICAL_SHARD
 	bool restoredChecksSrc = false; // DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS
 	bool adoptRestored = false; // DD_ADOPT_RESTORED_MOVES_INTO_QUEUE
+	int queueImpl = 0; // DD_RELOCATION_QUEUE_IMPLEMENTATION
 	double restartAt = 0; // > 0: replace the queue with a new one at this simulated time
 	double replaceInterval = 30.0; // after a restart, how often cancelled shards are asked for again
 };
@@ -82,6 +83,7 @@ struct HarnessResult {
 	double elapsedAfterRestart = 0;
 	int inFlightAt2s = 0, inFlightAt10s = 0; // relocators running 2 s and 10 s after the new queue starts
 	int queuedAt2s = 0;
+	int peakMoving = 0, peakMovingFetchedUnfinished = 0; // counted by the fake, so the same for any queue
 };
 
 Key shardKey(int i) {
@@ -155,6 +157,8 @@ struct FakeCluster : NonCopyable {
 	std::set<int> cancelledShards;
 	int completed = 0;
 	int finishWaiting = 0;
+	int moving = 0; // moves between the start of moveKeys and its end
+	int movingFetchedUnfinished = 0; // moves whose fetch is done but whose finish is not
 	int cleanUps = 0;
 	bool restarted = false;
 	DDQueue* liveQueue = nullptr;
@@ -218,6 +222,7 @@ struct WaitCounter {
 	explicit WaitCounter(int* counter) : counter(counter) { ++*counter; }
 	~WaitCounter() { --*counter; }
 };
+
 
 class FakeTxnProcessor final : public IDDTxnProcessor {
 	FakeCluster* cluster;
@@ -317,6 +322,7 @@ private:
 		int shard = c->shardOf(range);
 		int destTeam = c->teamIndexOf(params.destinationTeam);
 
+		WaitCounter moving(&c->moving);
 		double fetchDoneAt = now() + c->p.fetchSeconds * (0.5 + deterministicRandom()->random01());
 		bool persist = c->p.shardEncoded && params.dataMoveId.isValid() && params.dataMoveId != anonymousShardId;
 		if (persist) {
@@ -329,6 +335,7 @@ private:
 		}
 		co_await delay(std::max(0.0, fetchDoneAt - now()));
 		params.dataMovementComplete.send(Void());
+		WaitCounter fetchedUnfinished(&c->movingFetchedUnfinished);
 
 		{
 			WaitCounter waiting(&c->finishWaiting);
@@ -387,6 +394,8 @@ Future<Void> serveAverageShardBytes(FakeCluster* cluster, FutureStream<Promise<i
 Future<Void> sample(FakeCluster* cluster, HarnessResult* result) {
 	while (true) {
 		co_await delay(1.0);
+		result->peakMoving = std::max(result->peakMoving, cluster->moving);
+		result->peakMovingFetchedUnfinished = std::max(result->peakMovingFetchedUnfinished, cluster->movingFetchedUnfinished);
 		DDQueue* queue = cluster->liveQueue;
 		if (queue == nullptr) {
 			continue;
@@ -421,7 +430,7 @@ struct Incarnation : NonCopyable {
 	DDEnabledState ddEnabledState;
 	Reference<AsyncVar<bool>> processingUnhealthy = makeReference<AsyncVar<bool>>(false);
 	Reference<AsyncVar<bool>> processingWiggle = makeReference<AsyncVar<bool>>(false);
-	Reference<DDQueue> queue;
+	Reference<IDDRelocationQueue> queue;
 	std::vector<Future<Void>> actors;
 	Future<Void> running;
 	FakeCluster* cluster;
@@ -461,12 +470,12 @@ struct Incarnation : NonCopyable {
 			                      relocationsIn,
 			                      shardMetrics,
 			                      topKMetrics };
-		queue = makeReference<DDQueue>(params);
+		queue = makeDDRelocationQueue(params);
 		actors.push_back(serveTeamRequests(cluster, getTeam.getFuture()));
 		actors.push_back(serveShardMetrics(cluster, shardMetrics.getFuture()));
 		actors.push_back(serveAverageShardBytes(cluster, averageShardBytes.getFuture()));
-		running = DDQueue::run(queue, processingUnhealthy, processingWiggle, unhealthyCount.getFuture(), &ddEnabledState);
-		cluster->liveQueue = queue.getPtr();
+		running = queue->run(processingUnhealthy, processingWiggle, unhealthyCount.getFuture(), &ddEnabledState);
+		cluster->liveQueue = p.queueImpl == 0 ? static_cast<DDQueue*>(queue.getPtr()) : nullptr;
 	}
 
 	~Incarnation() { cluster->liveQueue = nullptr; }
@@ -521,6 +530,7 @@ Future<HarnessResult> runHarness(HarnessParams p) {
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->ENABLE_DD_PHYSICAL_SHARD = p.physicalShard;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS = p.restoredChecksSrc;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE = p.adoptRestored;
+	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_RELOCATION_QUEUE_IMPLEMENTATION = p.queueImpl;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_HOLD_BUSYNESS_UNTIL_COMPLETE = p.holdBusyness;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_MAX_FETCHED_UNFINISHED = p.maxFetchedUnfinished;
 
@@ -560,10 +570,10 @@ Future<HarnessResult> runHarness(HarnessParams p) {
 		}
 		Future<Void> replacing = replaceCancelled(&cluster, inc.get());
 		co_await delay(2.0);
-		result.inFlightAt2s = inc->queue->activeRelocations;
-		result.queuedAt2s = inc->queue->queuedRelocations;
+		result.inFlightAt2s = cluster.liveQueue ? cluster.liveQueue->activeRelocations : cluster.moving;
+		result.queuedAt2s = cluster.liveQueue ? cluster.liveQueue->queuedRelocations : 0;
 		co_await delay(8.0);
-		result.inFlightAt10s = inc->queue->activeRelocations;
+		result.inFlightAt10s = cluster.liveQueue ? cluster.liveQueue->activeRelocations : cluster.moving;
 		while (cluster.completed < p.numMoves && now() - start < p.timeoutSeconds) {
 			co_await delay(5.0);
 		}
@@ -581,9 +591,10 @@ Future<HarnessResult> runHarness(HarnessParams p) {
 
 void report(char const* name, HarnessParams const& p, HarnessResult const& r) {
 	std::cout << name << ": servers=" << p.numServers << " moves=" << p.numMoves << " fetch=" << p.fetchSeconds
-	          << "s hold=" << p.holdBusyness << " knee=" << p.stormKnee << " cap=" << p.maxFetchedUnfinished
+	          << "s impl=" << p.queueImpl << " hold=" << p.holdBusyness << " knee=" << p.stormKnee << " cap=" << p.maxFetchedUnfinished
 	          << " finishConcurrency=" << p.finishConcurrency << " finish=" << p.finishSeconds << "s -> completed "
-	          << r.completed << " in " << r.elapsed << " simulated s; peak InFlight " << r.peakInFlight
+	          << r.completed << " in " << r.elapsed << " simulated s; peak moving (fake) " << r.peakMoving
+	          << ", peak moving-fetched-unfinished (fake) " << r.peakMovingFetchedUnfinished << "; queue peak InFlight " << r.peakInFlight
 	          << ", peak fetched-but-unfinished " << r.peakFetchedUnfinished << ", peak queued " << r.peakQueued
 	          << ", mean InFlight " << (r.samples ? r.sumInFlight / r.samples : 0) << ", mean fetched-but-unfinished "
 	          << (r.samples ? r.sumFetchedUnfinished / r.samples : 0);
@@ -884,4 +895,55 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Footprint") {
 	          << " servers: peak RSS grew " << (after - before) / 1e6 << " MB = " << (after - before) / numShards
 	          << " bytes per shard (key-range map plus team maps only), built in " << (timer_monotonic() - t0)
 	          << " real s\n";
+}
+
+// The second queue implementation on small clusters: every move must still complete.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Impl/SimpleSmoke") {
+	HarnessParams p;
+	p.numServers = 60;
+	p.numMoves = 200;
+	p.excludedServers = 6;
+	p.queueImpl = 1;
+	HarnessResult r = co_await runHarness(p);
+	report("Impl/SimpleSmoke", p, r);
+	ASSERT_EQ(r.completed, p.numMoves);
+}
+
+TEST_CASE("/DataDistribution/DDQueue/Harness/Impl/SimpleRestartSmoke") {
+	HarnessParams p;
+	p.numServers = 60;
+	p.numMoves = 200;
+	p.excludedServers = 6;
+	p.shardEncoded = true;
+	p.restartAt = 30;
+	p.queueImpl = 1;
+	HarnessResult r = co_await runHarness(p);
+	report("Impl/SimpleRestartSmoke", p, r);
+	ASSERT_EQ(r.completed, p.numMoves);
+}
+
+// The two queue implementations on the same 4,000-server scenarios.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Impl/Compare") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
+	for (int scenario = 0; scenario < 3; scenario++) {
+		for (int impl = 0; impl < 2; impl++) {
+			HarnessParams p = scenario == 0 ? scaleParams(5.0) : scaleParams(1.0);
+			p.queueImpl = impl;
+			if (scenario >= 1) {
+				p.stormKnee = 100;
+			}
+			if (scenario == 2) {
+				p.shardEncoded = true;
+				p.destPool = 800;
+				p.restartAt = 300;
+			}
+			p.maxFetchedUnfinished = scenario >= 1 ? 30 : 0;
+			p.holdBusyness = impl == 0 && scenario >= 1; // DDQueue gets its best configuration; the simple queue holds always
+			p.adoptRestored = impl == 0;
+			HarnessResult r = co_await runHarness(p);
+			report(scenario == 0 ? "Impl/Compare/SlowFinish" : (scenario == 1 ? "Impl/Compare/Storm" : "Impl/Compare/StormRestart"), p, r);
+		}
+	}
 }
