@@ -439,7 +439,7 @@ public:
 
 	// Optional components that can be set after ::init(). They're optional when test, but required for DD being
 	// fully-functional.
-	DDTeamCollection* teamCollection;
+	IDDTeamCollection* teamCollection;
 	Reference<ShardsAffectedByTeamFailure> shardsAffectedByTeamFailure;
 	// consumer is a yield stream from producer. The RelocateShard is pushed into relocationProducer and popped from
 	// relocationConsumer (by DDQueue)
@@ -3341,8 +3341,8 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 			                                    self->ddId,
 			                                    &normalDDQueueErrors()));
 
-			std::vector<DDTeamCollection*> teamCollectionsPtrs;
-			self->context->primaryTeamCollection = makeReference<DDTeamCollection>(DDTeamCollectionInitParams{
+			std::vector<IDDTeamCollection*> teamCollectionsPtrs;
+			self->context->primaryTeamCollection = makeDDTeamCollection(DDTeamCollectionInitParams{
 			    self->txnProcessor,
 			    self->ddId,
 			    self->lock,
@@ -3368,7 +3368,7 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 			    IAsyncListener<RequestStream<RecruitStorageRequest>>::create(
 			        self->dbInfo, [](auto const& info) { return info.clusterInterface.recruitStorage; });
 			if (self->configuration.usableRegions > 1) {
-				self->context->remoteTeamCollection = makeReference<DDTeamCollection>(
+				self->context->remoteTeamCollection = makeDDTeamCollection(
 				    DDTeamCollectionInitParams{ self->txnProcessor,
 				                                self->ddId,
 				                                self->lock,
@@ -3390,21 +3390,19 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 				                                self->bulkLoadTaskCollection,
 				                                self->context->ddQueue->getPipelineFull() });
 				teamCollectionsPtrs.push_back(self->context->remoteTeamCollection.getPtr());
-				self->context->remoteTeamCollection->teamCollections = teamCollectionsPtrs;
-				actors.push_back(reportErrorsExcept(DDTeamCollection::run(self->context->remoteTeamCollection,
-				                                                          self->initData,
+				self->context->remoteTeamCollection->setPeers(teamCollectionsPtrs);
+				actors.push_back(reportErrorsExcept(self->context->remoteTeamCollection->run(self->initData,
 				                                                          tcis[1],
 				                                                          recruitStorage,
 				                                                          *self->context->ddEnabledState.get()),
 				                                    "DDTeamCollectionSecondary",
 				                                    self->ddId,
 				                                    &normalDDQueueErrors()));
-				actors.push_back(DDTeamCollection::printSnapshotTeamsInfo(self->context->remoteTeamCollection));
+				actors.push_back(self->context->remoteTeamCollection->printSnapshotTeamsInfo());
 			}
-			self->context->primaryTeamCollection->teamCollections = teamCollectionsPtrs;
+			self->context->primaryTeamCollection->setPeers(teamCollectionsPtrs);
 			self->teamCollection = self->context->primaryTeamCollection.getPtr();
-			actors.push_back(reportErrorsExcept(DDTeamCollection::run(self->context->primaryTeamCollection,
-			                                                          self->initData,
+			actors.push_back(reportErrorsExcept(self->context->primaryTeamCollection->run(self->initData,
 			                                                          tcis[0],
 			                                                          recruitStorage,
 			                                                          *self->context->ddEnabledState.get()),
@@ -3412,7 +3410,7 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 			                                    self->ddId,
 			                                    &normalDDQueueErrors()));
 
-			actors.push_back(DDTeamCollection::printSnapshotTeamsInfo(self->context->primaryTeamCollection));
+			actors.push_back(self->context->primaryTeamCollection->printSnapshotTeamsInfo());
 			actors.push_back(yieldPromiseStream(self->relocationProducer.getFuture(), self->relocationConsumer));
 			if (SERVER_KNOBS->SHARD_ENCODE_LOCATION_METADATA && SERVER_KNOBS->ENABLE_DD_PHYSICAL_SHARD) {
 				actors.push_back(monitorPhysicalShardStatus(self->physicalShardCollection));
@@ -3448,8 +3446,8 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 				}
 			}
 			self->teamCollection = nullptr;
-			self->context->primaryTeamCollection = Reference<DDTeamCollection>();
-			self->context->remoteTeamCollection = Reference<DDTeamCollection>();
+			self->context->primaryTeamCollection = Reference<IDDTeamCollection>();
+			self->context->remoteTeamCollection = Reference<IDDTeamCollection>();
 			if (err.code() == error_code_actor_cancelled) {
 				// When cancelled, we cannot clear asynchronously because
 				// this will result in invalid memory access. This should only
@@ -3968,9 +3966,9 @@ GetStorageWigglerStateReply getStorageWigglerStates(Reference<DataDistributor> s
 	GetStorageWigglerStateReply reply;
 	if (self->teamCollection) {
 		std::tie(reply.primary, reply.lastStateChangePrimary) = self->teamCollection->getStorageWigglerState();
-		if (self->teamCollection->teamCollections.size() > 1) {
+		if (self->teamCollection->peerCount() > 1) {
 			std::tie(reply.remote, reply.lastStateChangeRemote) =
-			    self->teamCollection->teamCollections[1]->getStorageWigglerState();
+			    self->teamCollection->peerStorageWigglerState(1);
 		}
 	}
 	return reply;
