@@ -3294,7 +3294,7 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 			actors.push_back(self->pollMoveKeysLock());
 			actors.push_back(monitorBackupPartitionRequired(self->txnProcessor->context(), &shards, self->ddId));
 
-			self->context->tracker = makeReference<DataDistributionTracker>(DataDistributionTrackerInitParams{
+			self->context->tracker = makeDDShardTracker(DataDistributionTrackerInitParams{
 			    .db = self->txnProcessor,
 			    .distributorId = self->ddId,
 			    .readyToStart = self->initialized,
@@ -3307,8 +3307,7 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 			    .trackerCancelled = &self->context->trackerCancelled,
 			    .usableRegions = self->configuration.usableRegions,
 			    .shardEncodeLocationMetadata = self->context->ddEnabledState->shardEncodeLocationMetadata() });
-			actors.push_back(reportErrorsExcept(DataDistributionTracker::run(self->context->tracker,
-			                                                                 self->initData,
+			actors.push_back(reportErrorsExcept(self->context->tracker->run(self->initData,
 			                                                                 getShardMetrics.getFuture(),
 			                                                                 getTopKShardMetrics.getFuture(),
 			                                                                 getShardMetricsList.getFuture(),

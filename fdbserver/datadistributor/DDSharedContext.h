@@ -43,7 +43,7 @@ public:
 
 	Reference<ShardsAffectedByTeamFailure> shardsAffectedByTeamFailure;
 
-	Reference<DataDistributionTracker> tracker;
+	Reference<IDDShardTracker> tracker;
 	Reference<IDDRelocationQueue> ddQueue;
 	Reference<DDTeamCollection> primaryTeamCollection, remoteTeamCollection;
 
