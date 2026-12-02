@@ -390,6 +390,8 @@ public:
 
 	// Schedules cancellation of a data move.
 	void enqueueCancelledDataMove(UID dataMoveId, KeyRange range, const DDEnabledState* ddEnabledState);
+	// A newer relocation overlapping a queued restored move cancels it, with cleanup, instead of racing it.
+	void supersedeQueuedRestoredMoves(KeyRangeRef keys);
 
 	void refreshCounter();
 

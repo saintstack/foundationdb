@@ -66,6 +66,7 @@ struct HarnessParams {
 	int queueImpl = 0; // DD_RELOCATION_QUEUE_IMPLEMENTATION
 	bool simpleTiers = true; // DD_SIMPLE_QUEUE_PRIORITY_TIERS
 	bool capCountsAll = false; // DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING
+	int supersedeAfterRestart = 0; // after a restart, ask again, urgently, for this many shards that have a persisted move
 	int urgentMoves = 0; // > 0: the last urgentMoves shards are urgent repairs requested at urgentAt, the rest rebalances
 	double urgentAt = 200;
 	double restartAt = 0; // > 0: replace the queue with a new one at this simulated time
@@ -599,6 +600,12 @@ Future<HarnessResult> runHarness(HarnessParams p) {
 			}
 		}
 		Future<Void> replacing = replaceCancelled(&cluster, inc.get());
+		int superseding = 0;
+		for (auto const& [id, m] : toResume) {
+			if (superseding++ < p.supersedeAfterRestart) {
+				inc->requestMove(m.shard, DataMovementReason::TEAM_1_LEFT);
+			}
+		}
 		co_await delay(2.0);
 		result.inFlightAt2s = cluster.liveQueue ? cluster.liveQueue->activeRelocations : cluster.moving;
 		result.queuedAt2s = cluster.liveQueue ? cluster.liveQueue->queuedRelocations : 0;
@@ -1096,4 +1103,53 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Physical/RestartSmoke") {
 	HarnessResult r = co_await runHarness(p);
 	report("Physical/RestartSmoke", p, r);
 	ASSERT_EQ(r.completed, p.numMoves);
+}
+
+// A newer relocation for a shard whose restored move is still queued supersedes it: the restored move is cancelled with
+// cleanup and the new request completes the shard. Every move must still complete.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Supersede/Smoke") {
+	for (int impl = 0; impl < 2; impl++) {
+		HarnessParams p;
+		p.numServers = 24;
+		p.numMoves = 300;
+		p.excludedServers = 4;
+		p.shardEncoded = true;
+		p.restartAt = 30;
+		p.supersedeAfterRestart = 40;
+		p.queueImpl = impl;
+		p.adoptRestored = impl == 0;
+		HarnessResult r = co_await runHarness(p);
+		report(impl == 0 ? "Supersede/Smoke/DDQueue" : "Supersede/Smoke/Simple", p, r);
+		ASSERT_EQ(r.completed, p.numMoves);
+		if (impl == 0) {
+			ASSERT(r.cancelsAfterRestart > 0);
+		}
+	}
+}
+
+// The finish cap must not hold back urgent repairs.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Priority/UrgentCap") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
+	struct Variant {
+		const char* name;
+		int impl;
+		bool hold;
+		int cap;
+	};
+	for (Variant v : { Variant{ "DDQueue hold, no cap", 0, true, 0 },
+	                   Variant{ "DDQueue hold, cap 30", 0, true, 30 },
+	                   Variant{ "Simple, no cap", 1, false, 0 },
+	                   Variant{ "Simple, cap 30", 1, false, 30 } }) {
+		HarnessParams p = scaleParams(5.0, v.hold);
+		p.numMoves = 10200;
+		p.urgentMoves = 200;
+		p.queueImpl = v.impl;
+		p.maxFetchedUnfinished = v.cap;
+		p.capCountsAll = v.impl == 1;
+		p.timeoutSeconds = 6000;
+		HarnessResult r = co_await runHarness(p);
+		report(v.name, p, r);
+	}
 }

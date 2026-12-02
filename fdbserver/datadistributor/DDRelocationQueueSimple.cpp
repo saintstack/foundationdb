@@ -65,6 +65,7 @@ struct Entry {
 	bool launching = false;
 	UID chargedSrc; // the one source server whose slot this move holds while it runs
 	int bin = 0; // priority tier: a move only competes for slots with moves of the same or a higher tier
+	std::vector<Future<Void>> blockers; // cleanups of superseded restored moves that must finish before this launches
 	std::shared_ptr<DataMove> restored;
 };
 
@@ -74,7 +75,8 @@ public:
 	  : distributorId(p.id), lock(p.lock), txn(p.db), teamCollections(p.teamCollections),
 	    shardsAffected(p.shardsAffectedByTeamFailure), input(p.relocationConsumer),
 	    startMoveKeysLock(SERVER_KNOBS->DD_MOVE_KEYS_PARALLELISM),
-	    finishMoveKeysLock(SERVER_KNOBS->DD_MOVE_KEYS_PARALLELISM) {}
+	    finishMoveKeysLock(SERVER_KNOBS->DD_MOVE_KEYS_PARALLELISM),
+	    cleanUpDataMoveLock(SERVER_KNOBS->DD_MOVE_KEYS_PARALLELISM) {}
 
 	int getUnhealthyRelocationCount() const override {
 		int n = 0;
@@ -102,7 +104,7 @@ private:
 	Reference<ShardsAffectedByTeamFailure> shardsAffected;
 	FutureStream<RelocateShard> input;
 	const DDEnabledState* ddEnabledState = nullptr;
-	FlowLock startMoveKeysLock, finishMoveKeysLock;
+	FlowLock startMoveKeysLock, finishMoveKeysLock, cleanUpDataMoveLock;
 	Reference<AsyncVar<bool>> pipelineFull = makeReference<AsyncVar<bool>>(false);
 
 	std::map<UID, Entry> entries; // every request that has not completed
@@ -174,11 +176,12 @@ private:
 		e.startTime = now();
 		e.moveReason = rs.moveReason;
 
-		// Queued requests wholly inside the new range are replaced by it, keeping their age and priority.
+		// Queued requests wholly inside the new range are replaced by it, keeping their age and priority. A restored
+		// move owns a persisted data move that needs cleanup, so it is superseded below instead.
 		std::vector<UID> replaced;
 		for (auto it = byBegin.lower_bound(e.keys.begin); it != byBegin.end() && it->first < e.keys.end; ++it) {
 			Entry const& old = entries.at(it->second);
-			if (!old.launching && e.keys.contains(old.keys)) {
+			if (!old.launching && !old.restored && e.keys.contains(old.keys)) {
 				replaced.push_back(it->second);
 			}
 		}
@@ -187,6 +190,31 @@ private:
 			e.startTime = std::min(e.startTime, old.startTime);
 			e.priority = std::max(e.priority, old.priority);
 			erase(id);
+		}
+
+		if (!rs.isRestore()) {
+			// A newer request cancels an overlapping restored move that has not launched, and waits for its cleanup.
+			std::vector<UID> superseded;
+			for (auto const& [begin, id] : byBegin) {
+				if (begin >= e.keys.end) {
+					break;
+				}
+				Entry const& old = entries.at(id);
+				if (old.restored && !old.launching && old.keys.end > e.keys.begin) {
+					superseded.push_back(id);
+				}
+			}
+			for (UID id : superseded) {
+				Future<Void> cleanup = txn->cleanUpDataMove(entries.at(id).restored->meta.id,
+				                                            lock,
+				                                            &cleanUpDataMoveLock,
+				                                            entries.at(id).restored->meta.ranges.front(),
+				                                            ddEnabledState,
+				                                            Optional<PromiseStream<Future<Void>>>());
+				e.blockers.push_back(cleanup);
+				addActor.send(wakeWhenDone(this, cleanup));
+				erase(id);
+			}
 		}
 
 		if (rs.isRestore()) {
@@ -203,6 +231,19 @@ private:
 			addActor.send(fetchSources(this, id));
 		}
 		wake.trigger();
+	}
+
+	static Future<Void> wakeWhenDone(SimpleRelocationQueue* self, Future<Void> f) {
+		Error error;
+		try {
+			co_await f;
+		} catch (Error& e) {
+			error = e;
+		}
+		if (error.isValid() && error.code() == error_code_actor_cancelled) {
+			throw error;
+		}
+		self->wake.trigger();
 	}
 
 	static Future<Void> fetchSources(SimpleRelocationQueue* self, UID id) {
@@ -223,11 +264,20 @@ private:
 		const double t = now();
 		for (auto const& key : order) {
 			const int pile = SERVER_KNOBS->DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING ? moving : fetchedUnfinished;
-			if (fetchCap > 0 && pile >= fetchCap) {
+			Entry& e = entries.at(std::get<2>(key));
+			// Moves are in priority order, so once the cap stops a move below the urgent range, everything after it is
+			// also below it. Urgent repairs are never held back by the cap.
+			if (fetchCap > 0 && pile >= fetchCap && e.priority < SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY) {
 				break;
 			}
-			Entry& e = entries.at(std::get<2>(key));
 			if (e.launching || !e.srcKnown || e.notBefore > t || e.src.empty()) {
+				continue;
+			}
+			bool blocked = false;
+			for (Future<Void> const& cleanup : e.blockers) {
+				blocked = blocked || !cleanup.isReady();
+			}
+			if (blocked) {
 				continue;
 			}
 			// A fetch reads from one replica, so the move holds a slot on the least busy source only.

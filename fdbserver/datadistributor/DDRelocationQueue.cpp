@@ -863,6 +863,33 @@ void DDQueue::processRelocationComplete(const RelocateData& done) {
 	}
 }
 
+void DDQueue::supersedeQueuedRestoredMoves(KeyRangeRef keys) {
+	std::vector<RelocateData> superseded;
+	std::set<UID> seen;
+	auto ranges = queueMap.intersectingRanges(keys);
+	for (auto r = ranges.begin(); r != ranges.end(); ++r) {
+		RelocateData const& queued = r->value();
+		// Queued, not launched: a launched restored move is in inFlight and follows the ordinary rules.
+		if (queued.isRestore() && !queued.src.empty() && queue[queued.src[0]].contains(queued) &&
+		    seen.insert(queued.dataMoveId).second) {
+			superseded.push_back(queued);
+		}
+	}
+	for (RelocateData const& restored : superseded) {
+		for (UID const& server : restored.src) {
+			queue[server].erase(restored);
+		}
+		queueMap.insert(restored.keys, RelocateData());
+		queuedRelocations--;
+		finishRelocation(restored.priority, restored.healthPriority);
+		TraceEvent(SevInfo, "RestoredMoveSuperseded", distributorId)
+		    .detail("DataMoveID", restored.dataMoveId)
+		    .detail("Range", restored.keys)
+		    .detail("NewRange", keys);
+		enqueueCancelledDataMove(restored.dataMoveId, restored.dataMove->meta.ranges.front(), ddEnabledState);
+	}
+}
+
 void DDQueue::queueRelocation(RelocateShard rs, std::set<UID>& serversToLaunchFrom) {
 	PipelineMutation mutation(*this);
 	//TraceEvent("QueueRelocationBegin").detail("Begin", rd.keys.begin).detail("End", rd.keys.end);
@@ -870,6 +897,9 @@ void DDQueue::queueRelocation(RelocateShard rs, std::set<UID>& serversToLaunchFr
 	// remove all items from both queues that are fully contained in the new relocation (i.e. will be overwritten)
 	bool destinationFailureRetry = rs.retryIntent.present();
 	RelocateData rd(rs);
+	if (SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE && !rd.isRestore()) {
+		supersedeQueuedRestoredMoves(rd.keys);
+	}
 	if (destinationFailureRetry) {
 		auto ranges = queueMap.intersectingRanges(rd.keys);
 		for (auto r = ranges.begin(); r != ranges.end(); ++r) {
@@ -1192,6 +1222,7 @@ void DDQueue::launchQueuedWork(std::set<RelocateData, std::greater<RelocateData>
 		// the ones already fetched wait for it. The skipped move stays queued; processCompletedRelocations
 		// relaunches queued work once the pile drops below the cap.
 		if (SERVER_KNOBS->DD_MAX_FETCHED_UNFINISHED > 0 && !rd.isRestore() &&
+		    rd.priority < SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY &&
 		    fetchKeysComplete.size() >= SERVER_KNOBS->DD_MAX_FETCHED_UNFINISHED) {
 			launchBlockedByFinishCap = true;
 			continue;
@@ -1228,13 +1259,16 @@ void DDQueue::launchQueuedWork(std::set<RelocateData, std::greater<RelocateData>
 			}
 		}
 
-		if (overlappingInFlight && rd.isRestore() && SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE) {
-			// A restored move may split ordinary relocations, so it launches over them.
-			overlappingInFlight = false;
+		if (rd.isRestore() && SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE) {
+			// A restored move is the older request: it waits for an overlapping in-flight relocation instead of
+			// preempting it. A newer overlapping request supersedes it while it is still queued.
+			for (auto it = intersectingInFlight.begin(); it != intersectingInFlight.end(); ++it) {
+				overlappingInFlight = overlappingInFlight || inFlightActors.liveActorAt(it->range().begin);
+			}
 		}
 
 		if (overlappingInFlight) {
-			ASSERT(!rd.isRestore());
+			ASSERT(!rd.isRestore() || SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE);
 			// logRelocation( rd, "SkippingOverlappingInFlight" );
 			continue;
 		}
