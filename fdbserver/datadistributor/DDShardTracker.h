@@ -23,7 +23,7 @@
 
 // send request/signal to DDTracker through interface
 // call synchronous method from components outside DDShardTracker
-class IDDShardTracker {
+class IDDShardTracker : public ReferenceCounted<IDDShardTracker> {
 public:
 	Promise<Void> readyToStart;
 	FutureStream<GetMetricsRequest> getShardMetrics;
@@ -34,6 +34,14 @@ public:
 	FutureStream<BulkLoadShardRequest> triggerShardBulkLoading;
 
 	virtual double getAverageShardBytes() = 0;
+	// Runs the tracker; the future fails when the tracker does.
+	virtual Future<Void> run(Reference<InitialDataDistribution> const& initData,
+	                         FutureStream<GetMetricsRequest> const& getShardMetrics,
+	                         FutureStream<GetTopKMetricsRequest> const& getTopKMetrics,
+	                         FutureStream<GetMetricsListRequest> const& getShardMetricsList,
+	                         FutureStream<Promise<int64_t>> const& getAverageShardBytes,
+	                         FutureStream<RebalanceStorageQueueRequest> const& triggerStorageQueueRebalance,
+	                         FutureStream<BulkLoadShardRequest> const& triggerShardBulkLoading) = 0;
 	virtual ~IDDShardTracker() = default;
 };
 
@@ -55,7 +63,7 @@ struct DataDistributionTrackerInitParams {
 };
 
 // track the status of shards
-class DataDistributionTracker : public IDDShardTracker, public ReferenceCounted<DataDistributionTracker> {
+class DataDistributionTracker : public IDDShardTracker {
 public:
 	friend struct DataDistributionTrackerImpl;
 
@@ -138,7 +146,18 @@ public:
 	                        FutureStream<RebalanceStorageQueueRequest> const& triggerStorageQueueRebalance,
 	                        FutureStream<BulkLoadShardRequest> const& triggerShardBulkLoading);
 
+	Future<Void> run(Reference<InitialDataDistribution> const& initData,
+	                 FutureStream<GetMetricsRequest> const& getShardMetrics,
+	                 FutureStream<GetTopKMetricsRequest> const& getTopKMetrics,
+	                 FutureStream<GetMetricsListRequest> const& getShardMetricsList,
+	                 FutureStream<Promise<int64_t>> const& getAverageShardBytes,
+	                 FutureStream<RebalanceStorageQueueRequest> const& triggerStorageQueueRebalance,
+	                 FutureStream<BulkLoadShardRequest> const& triggerShardBulkLoading) override;
+
 	explicit DataDistributionTracker(DataDistributionTrackerInitParams const& params);
 };
+
+// Builds the shard tracker DD runs. Which implementation to build is decided here.
+Reference<IDDShardTracker> makeDDShardTracker(DataDistributionTrackerInitParams const& params);
 
 #endif // FOUNDATIONDB_DDSHARDTRACKER_H
