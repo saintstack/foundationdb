@@ -482,6 +482,7 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( DD_TEST_MAX_INFLIGHT,                                    0 );
 	init( DD_HOLD_BUSYNESS_UNTIL_COMPLETE,                     false );
 	init( DD_MAX_FETCHED_UNFINISHED,                               0 );
+	init( DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS,           false );
 	init( DD_FETCH_SOURCE_PARALLELISM,                          1000 ); if( randomize && buggify() ) DD_FETCH_SOURCE_PARALLELISM = 1;
 	init( DD_MERGE_LIMIT,                                       2000 ); if( randomize && buggify() ) DD_MERGE_LIMIT = 2;
 	init( DD_SHARD_METRICS_TIMEOUT,                             60.0 ); if( randomize && buggify() ) DD_SHARD_METRICS_TIMEOUT = 0.1;

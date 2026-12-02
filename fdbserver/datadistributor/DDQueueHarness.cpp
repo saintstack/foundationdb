@@ -58,6 +58,8 @@ struct HarnessParams {
 	bool holdBusyness = false; // DD_HOLD_BUSYNESS_UNTIL_COMPLETE
 	int maxFetchedUnfinished = 0; // DD_MAX_FETCHED_UNFINISHED
 	bool shardEncoded = false; // persist a record per started move; required for restartAt
+	bool physicalShard = false; // ENABLE_DD_PHYSICAL_SHARD
+	bool restoredChecksSrc = false; // DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS
 	double restartAt = 0; // > 0: replace the queue with a new one at this simulated time
 	double replaceInterval = 30.0; // after a restart, how often cancelled shards are asked for again
 };
@@ -511,7 +513,8 @@ Future<Void> replaceCancelled(FakeCluster* cluster, Incarnation* inc) {
 Future<HarnessResult> runHarness(HarnessParams p) {
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_MAX_PIPELINE_MOVES = std::numeric_limits<int>::max();
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->SHARD_ENCODE_LOCATION_METADATA = p.shardEncoded;
-	const_cast<ServerKnobs*>(SERVER_KNOBS)->ENABLE_DD_PHYSICAL_SHARD = false;
+	const_cast<ServerKnobs*>(SERVER_KNOBS)->ENABLE_DD_PHYSICAL_SHARD = p.physicalShard;
+	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS = p.restoredChecksSrc;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_HOLD_BUSYNESS_UNTIL_COMPLETE = p.holdBusyness;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_MAX_FETCHED_UNFINISHED = p.maxFetchedUnfinished;
 
@@ -707,4 +710,54 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Restart/Scale") {
 		       p,
 		       r);
 	}
+}
+
+namespace {
+HarnessParams restartParams(double finishSeconds, double knee, bool hold) {
+	HarnessParams p = scaleParams(finishSeconds, hold);
+	p.shardEncoded = true;
+	p.destPool = 800;
+	p.restartAt = 300;
+	p.stormKnee = knee;
+	return p;
+}
+} // namespace
+
+// Restart while the finish stage slows under its own backlog.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Restart/Storm") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
+	for (int variant = 0; variant < 3; variant++) {
+		HarnessParams p = restartParams(1.0, 100, variant >= 1);
+		p.maxFetchedUnfinished = variant == 2 ? 30 : 0;
+		HarnessResult r = co_await runHarness(p);
+		report(variant == 0 ? "Restart/Storm/Today" : (variant == 1 ? "Restart/Storm/Hold" : "Restart/Storm/HoldCap30"),
+		       p,
+		       r);
+	}
+}
+
+// Restart with the experimental physical-shard moves on, where an overloaded destination cancels a restored move.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Restart/Physical") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
+	for (int variant = 0; variant < 2; variant++) {
+		HarnessParams p = restartParams(5.0, 0, variant == 1);
+		p.physicalShard = true;
+		HarnessResult r = co_await runHarness(p);
+		report(variant == 0 ? "Restart/Physical/Today" : "Restart/Physical/Hold", p, r);
+	}
+}
+
+// Restored moves are made to pass canLaunchSrc like any other move.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Restart/SrcCheck") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
+	HarnessParams p = restartParams(5.0, 0, true);
+	p.restoredChecksSrc = true;
+	HarnessResult r = co_await runHarness(p);
+	report("Restart/SrcCheck/Hold", p, r);
 }
