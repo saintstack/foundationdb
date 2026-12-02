@@ -3319,7 +3319,7 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 			                                    self->ddId,
 			                                    &normalDDQueueErrors()));
 
-			self->context->ddQueue = makeReference<DDQueue>(
+			self->context->ddQueue = makeDDRelocationQueue(
 			    DDQueueInitParams{ .id = self->ddId,
 			                       .lock = self->lock,
 			                       .db = self->txnProcessor,
@@ -3334,8 +3334,7 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 			                       .relocationConsumer = self->relocationConsumer.getFuture(),
 			                       .getShardMetrics = getShardMetrics,
 			                       .getTopKMetrics = getTopKShardMetrics });
-			actors.push_back(reportErrorsExcept(DDQueue::run(self->context->ddQueue,
-			                                                 processingUnhealthy,
+			actors.push_back(reportErrorsExcept(self->context->ddQueue->run(processingUnhealthy,
 			                                                 processingWiggle,
 			                                                 getUnhealthyRelocationCount.getFuture(),
 			                                                 self->context->ddEnabledState.get()),
@@ -3364,7 +3363,7 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 			    getAverageShardBytes,
 			    triggerStorageQueueRebalance,
 			    self->bulkLoadTaskCollection,
-			    self->context->ddQueue->pipelineFull });
+			    self->context->ddQueue->getPipelineFull() });
 			teamCollectionsPtrs.push_back(self->context->primaryTeamCollection.getPtr());
 			Reference<IAsyncListener<RequestStream<RecruitStorageRequest>>> recruitStorage =
 			    IAsyncListener<RequestStream<RecruitStorageRequest>>::create(
@@ -3390,7 +3389,7 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 				                                getAverageShardBytes,
 				                                triggerStorageQueueRebalance,
 				                                self->bulkLoadTaskCollection,
-				                                self->context->ddQueue->pipelineFull });
+				                                self->context->ddQueue->getPipelineFull() });
 				teamCollectionsPtrs.push_back(self->context->remoteTeamCollection.getPtr());
 				self->context->remoteTeamCollection->teamCollections = teamCollectionsPtrs;
 				actors.push_back(reportErrorsExcept(DDTeamCollection::run(self->context->remoteTeamCollection,
