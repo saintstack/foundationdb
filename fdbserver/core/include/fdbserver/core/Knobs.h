@@ -368,6 +368,7 @@ public:
 	bool DD_HOLD_BUSYNESS_UNTIL_COMPLETE; // keep a move's busyness slots until it completes, not when its fetch ends
 	int DD_MAX_FETCHED_UNFINISHED; // launch no new relocation while this many are fetched but not complete (0 = off)
 	bool DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS; // test only: run canLaunchSrc for restored moves too
+	bool DD_ADOPT_RESTORED_MOVES_INTO_QUEUE; // queue restored moves like any other, so they wait for busyness
 	int DD_FETCH_SOURCE_PARALLELISM;
 	int DD_MERGE_LIMIT;
 	double DD_SHARD_METRICS_TIMEOUT;

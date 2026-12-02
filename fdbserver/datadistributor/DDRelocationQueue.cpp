@@ -992,6 +992,22 @@ void DDQueue::queueRelocation(RelocateShard rs, std::set<UID>& serversToLaunchFr
 			fetchingSourcesQueue.insert(rrs);
 			getSourceActors.insert(rrs.keys,
 			                       getSourceServersForRange(this, rrs, fetchSourceServersComplete, fetchSourceLock));
+		} else if (rd.isRestore() && SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE &&
+		           rrs.randomId == rd.randomId && rrs.keys == rd.keys) {
+			// A restored move already knows its source servers, so it skips source discovery and goes straight
+			// into the per-server queues, where it waits for busyness like any other move.
+			rrs.keys = affectedQueuedItems[r];
+			rrs.interval = TraceInterval("QueuedRelocation", rrs.randomId);
+			queuedRelocations++;
+			TraceEvent(SevVerbose, "QueuedRelocationsChanged")
+			    .detail("DataMoveID", rrs.dataMoveId)
+			    .detail("RandomID", rrs.randomId)
+			    .detail("Total", queuedRelocations);
+			startRelocation(rrs.priority, rrs.healthPriority);
+			for (int i = 0; i < rrs.src.size(); i++) {
+				queue[rrs.src[i]].insert(rrs);
+			}
+			serversToLaunchFrom.insert(rrs.src.begin(), rrs.src.end());
 		} else {
 			RelocateData newData(rrs);
 			newData.keys = affectedQueuedItems[r];
@@ -1212,6 +1228,11 @@ void DDQueue::launchQueuedWork(std::set<RelocateData, std::greater<RelocateData>
 			}
 		}
 
+		if (overlappingInFlight && rd.isRestore() && SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE) {
+			// A restored move may split ordinary relocations, so it launches over them.
+			overlappingInFlight = false;
+		}
+
 		if (overlappingInFlight) {
 			ASSERT(!rd.isRestore());
 			// logRelocation( rd, "SkippingOverlappingInFlight" );
@@ -1232,7 +1253,8 @@ void DDQueue::launchQueuedWork(std::set<RelocateData, std::greater<RelocateData>
 		// SOMEDAY: the list of source servers may be outdated since they were fetched when the work was put in the
 		// queue
 		// FIXME: we need spare capacity even when we're just going to be cancelling work via TEAM_HEALTHY
-		if ((!rd.isRestore() || SERVER_KNOBS->DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS) &&
+		if ((!rd.isRestore() || SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE ||
+		     SERVER_KNOBS->DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS) &&
 		    !canLaunchSrc(rd, teamSize, singleRegionTeamSize, busymap, cancellableRelocations)) {
 			// logRelocation( rd, "SkippingQueuedRelocation" );
 			if (rd.bulkLoadTask.present()) {
@@ -1250,7 +1272,7 @@ void DDQueue::launchQueuedWork(std::set<RelocateData, std::greater<RelocateData>
 		// logRelocation( rd, "LaunchingRelocation" );
 		DebugRelocationTraceEvent(rd.interval.end(), distributorId).detail("Result", "Success");
 
-		if (!rd.isRestore()) {
+		if (!rd.isRestore() || SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE) {
 			queuedRelocations--;
 			TraceEvent(SevVerbose, "QueuedRelocationsChanged")
 			    .detail("DataMoveID", rd.dataMoveId)
@@ -3042,7 +3064,7 @@ struct DDQueueImpl {
 			DDQueue::PipelineMutation mutation(*state->self);
 			state->self->pendingGateRelocations--;
 			state->self->updatePipelineFull();
-			if (rs.isRestore()) {
+			if (rs.isRestore() && !SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE) {
 				ASSERT(rs.dataMove != nullptr);
 				ASSERT(rs.dataMoveId.isValid());
 				state->self->launchQueuedWork(RelocateData(rs), state->self->ddEnabledState);

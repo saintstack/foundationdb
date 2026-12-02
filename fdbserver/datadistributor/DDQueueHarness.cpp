@@ -60,6 +60,7 @@ struct HarnessParams {
 	bool shardEncoded = false; // persist a record per started move; required for restartAt
 	bool physicalShard = false; // ENABLE_DD_PHYSICAL_SHARD
 	bool restoredChecksSrc = false; // DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS
+	bool adoptRestored = false; // DD_ADOPT_RESTORED_MOVES_INTO_QUEUE
 	double restartAt = 0; // > 0: replace the queue with a new one at this simulated time
 	double replaceInterval = 30.0; // after a restart, how often cancelled shards are asked for again
 };
@@ -77,6 +78,8 @@ struct HarnessResult {
 	int cancelsAfterRestart = 0;
 	int peakInFlightAfterRestart = 0;
 	double elapsedAfterRestart = 0;
+	int inFlightAt2s = 0, inFlightAt10s = 0; // relocators running 2 s and 10 s after the new queue starts
+	int queuedAt2s = 0;
 };
 
 Key shardKey(int i) {
@@ -515,6 +518,7 @@ Future<HarnessResult> runHarness(HarnessParams p) {
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->SHARD_ENCODE_LOCATION_METADATA = p.shardEncoded;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->ENABLE_DD_PHYSICAL_SHARD = p.physicalShard;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS = p.restoredChecksSrc;
+	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE = p.adoptRestored;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_HOLD_BUSYNESS_UNTIL_COMPLETE = p.holdBusyness;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_MAX_FETCHED_UNFINISHED = p.maxFetchedUnfinished;
 
@@ -553,6 +557,11 @@ Future<HarnessResult> runHarness(HarnessParams p) {
 			}
 		}
 		Future<Void> replacing = replaceCancelled(&cluster, inc.get());
+		co_await delay(2.0);
+		result.inFlightAt2s = inc->queue->activeRelocations;
+		result.queuedAt2s = inc->queue->queuedRelocations;
+		co_await delay(8.0);
+		result.inFlightAt10s = inc->queue->activeRelocations;
 		while (cluster.completed < p.numMoves && now() - start < p.timeoutSeconds) {
 			co_await delay(5.0);
 		}
@@ -579,7 +588,8 @@ void report(char const* name, HarnessParams const& p, HarnessResult const& r) {
 	if (p.restartAt > 0) {
 		std::cout << " | restart at " << p.restartAt << "s: done " << r.completedAtRestart << ", persisted "
 		          << r.persistedAtRestart << ", cancelled after restart " << r.cancelsAfterRestart
-		          << ", peak InFlight after " << r.peakInFlightAfterRestart << ", took " << r.elapsedAfterRestart
+		          << ", InFlight at +2s " << r.inFlightAt2s << " (queued " << r.queuedAt2s << "), at +10s "
+		          << r.inFlightAt10s << ", peak InFlight after " << r.peakInFlightAfterRestart << ", took " << r.elapsedAfterRestart
 		          << "s more";
 	}
 	std::cout << "\n";
@@ -760,4 +770,51 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Restart/SrcCheck") {
 	p.restoredChecksSrc = true;
 	HarnessResult r = co_await runHarness(p);
 	report("Restart/SrcCheck/Hold", p, r);
+}
+
+// Restored moves adopted into the queue: they wait for busyness without being dropped.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Restart/Adopt") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
+	for (int variant = 0; variant < 3; variant++) {
+		HarnessParams p = restartParams(variant == 2 ? 1.0 : 5.0, variant == 2 ? 100 : 0, variant >= 1);
+		p.adoptRestored = true;
+		p.maxFetchedUnfinished = variant == 2 ? 30 : 0;
+		HarnessResult r = co_await runHarness(p);
+		report(variant == 0 ? "Restart/Adopt/Today"
+		                    : (variant == 1 ? "Restart/Adopt/Hold" : "Restart/Adopt/StormHoldCap30"),
+		       p,
+		       r);
+	}
+}
+
+TEST_CASE("/DataDistribution/DDQueue/Harness/Restart/AdoptSmoke") {
+	HarnessParams p;
+	p.numServers = 60;
+	p.numMoves = 200;
+	p.excludedServers = 6;
+	p.shardEncoded = true;
+	p.restartAt = 30;
+	p.adoptRestored = true;
+	HarnessResult r = co_await runHarness(p);
+	report("Restart/AdoptSmoke", p, r);
+	ASSERT_EQ(r.completed, p.numMoves);
+}
+
+// How many restored moves start at once: the bypass against adopting them into the queue.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Restart/Burst") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
+	for (int variant = 0; variant < 4; variant++) {
+		HarnessParams p = restartParams(5.0, 0, variant >= 2);
+		p.adoptRestored = (variant & 1) != 0;
+		HarnessResult r = co_await runHarness(p);
+		report(variant == 0 ? "Restart/Burst/Today/Bypass"
+		                    : (variant == 1 ? "Restart/Burst/Today/Adopt"
+		                                    : (variant == 2 ? "Restart/Burst/Hold/Bypass" : "Restart/Burst/Hold/Adopt")),
+		       p,
+		       r);
+	}
 }
