@@ -1269,6 +1269,7 @@ void DDQueue::launchQueuedWork(std::set<RelocateData, std::greater<RelocateData>
 
 		if (overlappingInFlight) {
 			ASSERT(!rd.isRestore() || SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE);
+			launchBlockedByOverlap = launchBlockedByOverlap || rd.isRestore();
 			// logRelocation( rd, "SkippingOverlappingInFlight" );
 			continue;
 		}
@@ -1287,8 +1288,9 @@ void DDQueue::launchQueuedWork(std::set<RelocateData, std::greater<RelocateData>
 		// SOMEDAY: the list of source servers may be outdated since they were fetched when the work was put in the
 		// queue
 		// FIXME: we need spare capacity even when we're just going to be cancelling work via TEAM_HEALTHY
-		if ((!rd.isRestore() || SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE ||
-		     SERVER_KNOBS->DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS) &&
+		// A restored move already holds its destination assignment, so source busyness never defers it: at priority
+		// 110 it would starve behind newer higher-priority work on the same servers.
+		if ((!rd.isRestore() || SERVER_KNOBS->DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS) &&
 		    !canLaunchSrc(rd, teamSize, singleRegionTeamSize, busymap, cancellableRelocations)) {
 			// logRelocation( rd, "SkippingQueuedRelocation" );
 			if (rd.bulkLoadTask.present()) {
@@ -3196,9 +3198,11 @@ struct DDQueueImpl {
 				    .suppressFor(1.0)
 				    .detail("Drained", drained + 1);
 			}
-			if (state->self->launchBlockedByFinishCap &&
-			    state->self->fetchKeysComplete.size() < SERVER_KNOBS->DD_MAX_FETCHED_UNFINISHED) {
+			if ((state->self->launchBlockedByFinishCap &&
+			     state->self->fetchKeysComplete.size() < SERVER_KNOBS->DD_MAX_FETCHED_UNFINISHED) ||
+			    state->self->launchBlockedByOverlap) {
 				state->self->launchBlockedByFinishCap = false;
+				state->self->launchBlockedByOverlap = false;
 				bool wasEmpty = state->serversToLaunchFrom.empty();
 				for (auto const& [serverId, serverQueue] : state->self->queue) {
 					state->serversToLaunchFrom.insert(serverId);

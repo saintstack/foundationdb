@@ -76,7 +76,8 @@ public:
 	    shardsAffected(p.shardsAffectedByTeamFailure), input(p.relocationConsumer),
 	    startMoveKeysLock(SERVER_KNOBS->DD_MOVE_KEYS_PARALLELISM),
 	    finishMoveKeysLock(SERVER_KNOBS->DD_MOVE_KEYS_PARALLELISM),
-	    cleanUpDataMoveLock(SERVER_KNOBS->DD_MOVE_KEYS_PARALLELISM) {}
+	    cleanUpDataMoveLock(SERVER_KNOBS->DD_MOVE_KEYS_PARALLELISM),
+	    urgentFinishLock(SERVER_KNOBS->DD_SIMPLE_QUEUE_URGENT_FINISH_SLOTS) {}
 
 	int getUnhealthyRelocationCount() const override {
 		int n = 0;
@@ -104,7 +105,14 @@ private:
 	Reference<ShardsAffectedByTeamFailure> shardsAffected;
 	FutureStream<RelocateShard> input;
 	const DDEnabledState* ddEnabledState = nullptr;
-	FlowLock startMoveKeysLock, finishMoveKeysLock, cleanUpDataMoveLock;
+	FlowLock startMoveKeysLock, finishMoveKeysLock, cleanUpDataMoveLock, urgentFinishLock;
+
+	// Urgent moves finish through their own lock so they never queue behind a pile of ordinary finishes.
+	FlowLock* finishLockFor(int priority) {
+		bool urgent =
+		    SERVER_KNOBS->DD_SIMPLE_QUEUE_URGENT_FINISH_SLOTS > 0 && priority >= SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY;
+		return urgent ? &urgentFinishLock : &finishMoveKeysLock;
+	}
 	Reference<AsyncVar<bool>> pipelineFull = makeReference<AsyncVar<bool>>(false);
 
 	std::map<UID, Entry> entries; // every request that has not completed
@@ -265,10 +273,9 @@ private:
 		for (auto const& key : order) {
 			const int pile = SERVER_KNOBS->DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING ? moving : fetchedUnfinished;
 			Entry& e = entries.at(std::get<2>(key));
-			// Moves are in priority order, so once the cap stops a move below the urgent range, everything after it is
-			// also below it. Urgent repairs are never held back by the cap.
-			if (fetchCap > 0 && pile >= fetchCap && e.priority < SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY) {
-				break;
+			// Urgent repairs and restored moves are never held back by the cap.
+			if (fetchCap > 0 && pile >= fetchCap && !e.restored && e.priority < SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY) {
+				continue;
 			}
 			if (e.launching || !e.srcKnown || e.notBefore > t || e.src.empty()) {
 				continue;
@@ -291,7 +298,9 @@ private:
 					bestUsed = held;
 				}
 			}
-			if (bestUsed >= srcCap || overlapsLaunching(e.keys, e.id)) {
+			// A restored move already holds its destination assignment, so slots never defer it: at priority 110 it
+			// would starve behind newer work on the same servers.
+			if ((bestUsed >= srcCap && !e.restored) || overlapsLaunching(e.keys, e.id)) {
 				continue;
 			}
 			e.launching = true;
@@ -337,7 +346,7 @@ private:
 			    co_await brokenPromiseToNever(self->teamCollections[0].getTeam.getReply(req));
 
 			if (best.first.present() && best.first.get()->isHealthy() &&
-			    self->destinationHasRoom(best.first.get()->getServerIDs(), e.bin)) {
+			    (e.restored || self->destinationHasRoom(best.first.get()->getServerIDs(), e.bin))) {
 				destIds = best.first.get()->getServerIDs();
 				placed = true;
 				self->moving++;
@@ -359,33 +368,32 @@ private:
 					                                    e.moveReason);
 				}
 				Promise<Void> fetched;
-				MoveKeysParams params =
-				    shardEncoded ? MoveKeysParams(moveId,
-				                                  std::vector<KeyRange>{ e.keys },
-				                                  destIds,
-				                                  destIds,
-				                                  self->lock,
-				                                  fetched,
-				                                  &self->startMoveKeysLock,
-				                                  &self->finishMoveKeysLock,
-				                                  false,
-				                                  e.id,
-				                                  self->ddEnabledState,
-				                                  CancelConflictingDataMoves::False,
-				                                  Optional<BulkLoadTaskState>())
-				                 : MoveKeysParams(moveId,
-				                                  e.keys,
-				                                  destIds,
-				                                  destIds,
-				                                  self->lock,
-				                                  fetched,
-				                                  &self->startMoveKeysLock,
-				                                  &self->finishMoveKeysLock,
-				                                  false,
-				                                  e.id,
-				                                  self->ddEnabledState,
-				                                  CancelConflictingDataMoves::False,
-				                                  Optional<BulkLoadTaskState>());
+				MoveKeysParams params = shardEncoded ? MoveKeysParams(moveId,
+				                                                      std::vector<KeyRange>{ e.keys },
+				                                                      destIds,
+				                                                      destIds,
+				                                                      self->lock,
+				                                                      fetched,
+				                                                      &self->startMoveKeysLock,
+				                                                      self->finishLockFor(e.priority),
+				                                                      false,
+				                                                      e.id,
+				                                                      self->ddEnabledState,
+				                                                      CancelConflictingDataMoves::False,
+				                                                      Optional<BulkLoadTaskState>())
+				                                     : MoveKeysParams(moveId,
+				                                                      e.keys,
+				                                                      destIds,
+				                                                      destIds,
+				                                                      self->lock,
+				                                                      fetched,
+				                                                      &self->startMoveKeysLock,
+				                                                      self->finishLockFor(e.priority),
+				                                                      false,
+				                                                      e.id,
+				                                                      self->ddEnabledState,
+				                                                      CancelConflictingDataMoves::False,
+				                                                      Optional<BulkLoadTaskState>());
 				Future<Void> moving = self->txn->moveKeys(params);
 				Future<Void> fetchedFuture = fetched.getFuture();
 				while (true) {

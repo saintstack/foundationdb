@@ -486,6 +486,7 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( DD_ADOPT_RESTORED_MOVES_INTO_QUEUE,                  false );
 	init( DD_RELOCATION_QUEUE_IMPLEMENTATION,                      0 );
 	init( DD_SIMPLE_QUEUE_PRIORITY_TIERS,                       true );
+	init( DD_SIMPLE_QUEUE_URGENT_FINISH_SLOTS,                     0 );
 	init( DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING,               false );
 	init( DD_FETCH_SOURCE_PARALLELISM,                          1000 ); if( randomize && buggify() ) DD_FETCH_SOURCE_PARALLELISM = 1;
 	init( DD_MERGE_LIMIT,                                       2000 ); if( randomize && buggify() ) DD_MERGE_LIMIT = 2;

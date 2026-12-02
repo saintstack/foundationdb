@@ -368,9 +368,13 @@ public:
 	bool DD_HOLD_BUSYNESS_UNTIL_COMPLETE; // keep a move's busyness slots until it completes, not when its fetch ends
 	int DD_MAX_FETCHED_UNFINISHED; // launch no new relocation while this many are fetched but not complete (0 = off)
 	bool DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS; // test only: run canLaunchSrc for restored moves too
-	bool DD_ADOPT_RESTORED_MOVES_INTO_QUEUE; // queue restored moves like any other, so they wait for busyness
+	bool DD_ADOPT_RESTORED_MOVES_INTO_QUEUE; // keep restored moves in the queue structures: a newer overlapping request
+	                                         // supersedes them while queued, and they wait for overlapping in-flight
+	                                         // work
 	int DD_RELOCATION_QUEUE_IMPLEMENTATION; // 0: DDQueue. 1: experimental simple queue, test harness only
 	bool DD_SIMPLE_QUEUE_PRIORITY_TIERS; // simple queue only: tier slot capacity by priority (false: one flat tier)
+	int DD_SIMPLE_QUEUE_URGENT_FINISH_SLOTS; // simple queue only: extra finish-stage slots reserved for unhealthy-class
+	                                         // moves (0: share one lock)
 	bool DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING; // simple queue only: DD_MAX_FETCHED_UNFINISHED counts every launched, unfinished move
 	int DD_FETCH_SOURCE_PARALLELISM;
 	int DD_MERGE_LIMIT;
