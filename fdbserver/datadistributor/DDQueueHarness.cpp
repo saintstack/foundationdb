@@ -24,6 +24,8 @@
 // the fake persists a record per started move, and restartAt tears the queue down and brings up a new one
 // that resumes the persisted moves, as a DD restart does.
 
+#include <sys/resource.h>
+
 #include <algorithm>
 #include <iostream>
 #include <map>
@@ -817,4 +819,69 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Restart/Burst") {
 		       p,
 		       r);
 	}
+}
+
+// Small, always-on cases for the knobs: every move must still complete.
+TEST_CASE("/DataDistribution/DDQueue/Harness/HoldSmoke") {
+	HarnessParams p;
+	p.numServers = 60;
+	p.numMoves = 200;
+	p.excludedServers = 6;
+	p.finishSeconds = 3.0;
+	p.holdBusyness = true;
+	HarnessResult r = co_await runHarness(p);
+	report("HoldSmoke", p, r);
+	ASSERT_EQ(r.completed, p.numMoves);
+}
+
+TEST_CASE("/DataDistribution/DDQueue/Harness/CapSmoke") {
+	HarnessParams p;
+	p.numServers = 60;
+	p.numMoves = 200;
+	p.excludedServers = 6;
+	p.finishSeconds = 3.0;
+	p.maxFetchedUnfinished = 5;
+	HarnessResult r = co_await runHarness(p);
+	report("CapSmoke", p, r);
+	ASSERT_EQ(r.completed, p.numMoves);
+}
+
+// Memory of one placement structure at scale: ShardsAffectedByTeamFailure with N shards. Lower bound only: the
+// real DD keeps several more copies of this state.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Footprint") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
+	const int numServers = 4000, teamSize = 3;
+	const char* env = getenv("DD_QUEUE_HARNESS_SHARDS");
+	const int numShards = env ? atoi(env) : 1500000;
+	std::vector<std::vector<UID>> teams;
+	for (int t = 0; t < numServers; t++) {
+		std::vector<UID> ids;
+		for (int k = 0; k < teamSize; k++) {
+			ids.push_back(UID(1000 + (t + k) % numServers, 1));
+		}
+		std::sort(ids.begin(), ids.end());
+		teams.push_back(ids);
+	}
+	auto maxRssBytes = [] {
+		rusage u;
+		getrusage(RUSAGE_SELF, &u);
+		return static_cast<double>(u.ru_maxrss); // bytes on macOS
+	};
+	double before = maxRssBytes();
+	double t0 = timer_monotonic();
+	auto shards = makeReference<ShardsAffectedByTeamFailure>();
+	for (int i = 0; i < numShards; i++) {
+		KeyRange range(KeyRangeRef(shardKey(i), shardKey(i + 1)));
+		shards->defineShard(range);
+		shards->moveShard(
+		    range, std::vector<ShardsAffectedByTeamFailure::Team>{ ShardsAffectedByTeamFailure::Team(teams[i % numServers], true) });
+		shards->finishMove(range);
+	}
+	double after = maxRssBytes();
+	std::cout << "Footprint: ShardsAffectedByTeamFailure with " << numShards << " shards over " << numServers
+	          << " servers: peak RSS grew " << (after - before) / 1e6 << " MB = " << (after - before) / numShards
+	          << " bytes per shard (key-range map plus team maps only), built in " << (timer_monotonic() - t0)
+	          << " real s\n";
 }
