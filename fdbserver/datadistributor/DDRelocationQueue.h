@@ -27,11 +27,17 @@
 
 // send request/signal to DDRelocationQueue through interface
 // call synchronous method from components outside DDRelocationQueue
-class IDDRelocationQueue {
+class IDDRelocationQueue : public ReferenceCounted<IDDRelocationQueue> {
 public:
 	virtual int getUnhealthyRelocationCount() const = 0;
+	// Runs the queue; the future fails when the queue does.
+	virtual Future<Void> run(Reference<AsyncVar<bool>> processingUnhealthy,
+	                         Reference<AsyncVar<bool>> processingWiggle,
+	                         FutureStream<Promise<int>> getUnhealthyRelocationCount,
+	                         const DDEnabledState* ddEnabledState) = 0;
+	// True while the relocation pipeline is at its limit; team collections throttle on it.
+	virtual Reference<AsyncVar<bool>> getPipelineFull() const = 0;
 	virtual ~IDDRelocationQueue() = default;
-	;
 };
 
 // DDQueue use RelocateData to track proposed movements
@@ -121,8 +127,11 @@ struct DDQueueInitParams {
 	PromiseStream<GetTopKMetricsRequest> const& getTopKMetrics;
 };
 
+// Builds the relocation queue DD runs. Which implementation to build is decided here.
+Reference<IDDRelocationQueue> makeDDRelocationQueue(DDQueueInitParams const& params);
+
 // DDQueue receives RelocateShard from any other DD components and schedules the actual movements
-class DDQueue : public IDDRelocationQueue, public ReferenceCounted<DDQueue> {
+class DDQueue : public IDDRelocationQueue {
 	const DDEnabledState* ddEnabledState = nullptr;
 
 public:
@@ -383,6 +392,11 @@ public:
 	Future<Void> periodicalRefreshCounter();
 
 	int getUnhealthyRelocationCount() const override;
+	Future<Void> run(Reference<AsyncVar<bool>> processingUnhealthy,
+	                 Reference<AsyncVar<bool>> processingWiggle,
+	                 FutureStream<Promise<int>> getUnhealthyRelocationCount,
+	                 const DDEnabledState* ddEnabledState) override;
+	Reference<AsyncVar<bool>> getPipelineFull() const override { return pipelineFull; }
 
 	// Simulation-only test hook, off by default (BULKLOAD_SIM_INJECT_DEST_TEAM_FAILURES). A team rarely
 	// goes unhealthy inside the window a bulkload move is in flight, so the retry and give-up paths need
