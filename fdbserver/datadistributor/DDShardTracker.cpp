@@ -1350,6 +1350,28 @@ struct DataDistributionTrackerImpl {
 	}
 };
 
+Reference<IDDShardTracker> makeDDShardTracker(DataDistributionTrackerInitParams const& params) {
+	return makeReference<DataDistributionTracker>(params);
+}
+
+Future<Void> DataDistributionTracker::run(
+    const Reference<InitialDataDistribution>& initData,
+    const FutureStream<GetMetricsRequest>& getShardMetrics,
+    const FutureStream<GetTopKMetricsRequest>& getTopKMetrics,
+    const FutureStream<GetMetricsListRequest>& getShardMetricsList,
+    const FutureStream<Promise<int64_t>>& getAverageShardBytes,
+    const FutureStream<RebalanceStorageQueueRequest>& triggerStorageQueueRebalance,
+    const FutureStream<BulkLoadShardRequest>& triggerShardBulkLoading) {
+	return DataDistributionTracker::run(Reference<DataDistributionTracker>::addRef(this),
+	                                    initData,
+	                                    getShardMetrics,
+	                                    getTopKMetrics,
+	                                    getShardMetricsList,
+	                                    getAverageShardBytes,
+	                                    triggerStorageQueueRebalance,
+	                                    triggerShardBulkLoading);
+}
+
 Future<Void> DataDistributionTracker::run(
     Reference<DataDistributionTracker> self,
     const Reference<InitialDataDistribution>& initData,
