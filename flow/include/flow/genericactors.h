@@ -2055,23 +2055,25 @@ struct FlowLock : NonCopyable, public ReferenceCounted<FlowLock> {
 	FlowLock() : permits(1), active(0) {}
 	explicit FlowLock(int64_t permits) : permits(permits), active(0) {}
 
-	Future<Void> take(TaskPriority taskID = TaskPriority::DefaultYield, int64_t amount = 1) {
+	// A waiter with a higher `waiterPriority` is admitted before one with a lower priority; waiters of equal priority
+	// are admitted in arrival order, so callers that never pass a priority see plain FIFO.
+	Future<Void> take(TaskPriority taskID = TaskPriority::DefaultYield, int64_t amount = 1, int waiterPriority = 0) {
 		if (active + amount <= permits || active == 0) {
 			active += amount;
 			return safeYieldActor(taskID, amount);
 		}
-		return takeActor(taskID, amount);
+		return takeActor(taskID, amount, waiterPriority);
 	}
 	void release(int64_t amount = 1) {
 		ASSERT((active > 0 || amount == 0) && active - amount >= 0);
 		active -= amount;
 
 		while (!takers.empty()) {
-			if (active + takers.begin()->second <= permits || active == 0) {
-				std::pair<Promise<Void>, int64_t> next = std::move(*takers.begin());
-				active += next.second;
+			if (active + takers.begin()->amount <= permits || active == 0) {
+				Taker next = std::move(*takers.begin());
+				active += next.amount;
 				takers.pop_front();
-				next.first.send(Void());
+				next.promise.send(Void());
 			} else {
 				break;
 			}
@@ -2099,16 +2101,25 @@ struct FlowLock : NonCopyable, public ReferenceCounted<FlowLock> {
 	}
 
 private:
-	std::list<std::pair<Promise<Void>, int64_t>> takers;
+	struct Taker {
+		Promise<Void> promise;
+		int64_t amount;
+		int priority;
+	};
+	std::list<Taker> takers; // highest priority first, arrival order within a priority
 	const int64_t permits;
 	int64_t active;
 	Promise<Void> broken_on_destruct;
 
-	Future<Void> takeActor(TaskPriority taskID, int64_t amount) {
-		auto it = takers.emplace(takers.end(), Promise<Void>(), amount);
+	Future<Void> takeActor(TaskPriority taskID, int64_t amount, int waiterPriority) {
+		auto pos = takers.end();
+		while (pos != takers.begin() && std::prev(pos)->priority < waiterPriority) {
+			--pos;
+		}
+		auto it = takers.insert(pos, Taker{ Promise<Void>(), amount, waiterPriority });
 
 		try {
-			co_await it->first.getFuture();
+			co_await it->promise.getFuture();
 		} catch (Error& e) {
 			if (e.code() == error_code_actor_cancelled) {
 				takers.erase(it);

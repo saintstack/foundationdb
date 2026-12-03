@@ -373,6 +373,7 @@ public:
 	                                         // work
 	int DD_RELOCATION_QUEUE_IMPLEMENTATION; // 0: DDQueue. 1: experimental simple queue, test harness only
 	bool DD_SIMPLE_QUEUE_PRIORITY_TIERS; // simple queue only: tier slot capacity by priority (false: one flat tier)
+	bool DD_PRIORITY_ORDERED_FINISH_LOCK; // admit moves to the finish stage by DD priority instead of arrival order
 	int DD_SIMPLE_QUEUE_URGENT_FINISH_SLOTS; // simple queue only: extra finish-stage slots reserved for unhealthy-class
 	                                         // moves (0: share one lock)
 	bool DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING; // simple queue only: DD_MAX_FETCHED_UNFINISHED counts every launched, unfinished move

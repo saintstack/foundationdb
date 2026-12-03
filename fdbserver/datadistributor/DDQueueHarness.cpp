@@ -67,6 +67,7 @@ struct HarnessParams {
 	bool simpleTiers = true; // DD_SIMPLE_QUEUE_PRIORITY_TIERS
 	bool capCountsAll = false; // DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING
 	int urgentFinishSlots = 0; // DD_SIMPLE_QUEUE_URGENT_FINISH_SLOTS
+	bool priorityFinishLock = false; // DD_PRIORITY_ORDERED_FINISH_LOCK
 	int supersedeAfterRestart = 0; // after a restart, ask again, urgently, for this many shards that have a persisted move
 	int urgentMoves = 0; // > 0: the last urgentMoves shards are urgent repairs requested at urgentAt, the rest rebalances
 	double urgentAt = 200;
@@ -352,7 +353,7 @@ private:
 
 		{
 			WaitCounter waiting(&c->finishWaiting);
-			co_await finishLock->take();
+			co_await finishLock->take(TaskPriority::DefaultYield, 1, params.finishPriority);
 		}
 		FlowLock::Releaser releaser(*finishLock);
 		double service = c->p.finishSeconds;
@@ -560,6 +561,7 @@ Future<HarnessResult> runHarness(HarnessParams p) {
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_SIMPLE_QUEUE_PRIORITY_TIERS = p.simpleTiers;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING = p.capCountsAll;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_SIMPLE_QUEUE_URGENT_FINISH_SLOTS = p.urgentFinishSlots;
+	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_PRIORITY_ORDERED_FINISH_LOCK = p.priorityFinishLock;
 	const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_MOVE_KEYS_PARALLELISM = p.finishConcurrency;
 	if (p.urgentMoves > 0) {
 		// Thousands of queued rebalance-priority moves would otherwise park the background rebalancers on their
@@ -1160,7 +1162,8 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Priority/UrgentCap") {
 	}
 }
 
-// Urgent moves finishing through a reserved lock instead of the FIFO lock shared with a pile of ordinary finishes.
+// Urgent moves finishing through a reserved lock, or ahead of the pile in a priority-ordered lock, instead of the FIFO
+// lock shared with ordinary finishes.
 TEST_CASE("/DataDistribution/DDQueue/Harness/Priority/UrgentFinishLock") {
 	if (!scaleCasesEnabled()) {
 		co_return;
@@ -1168,24 +1171,26 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Priority/UrgentFinishLock") {
 	struct Variant {
 		const char* name;
 		int impl;
-		bool hold;
 		int cap;
 		int urgentFinishSlots;
+		bool priorityLock;
 	};
-	for (Variant v : { Variant{ "DDQueue today", 0, false, 0, 0 },
-	                   Variant{ "Simple, shared finish lock", 1, false, 0, 0 },
-	                   Variant{ "Simple, urgent finish slots 5", 1, false, 0, 5 },
-	                   Variant{ "Simple, urgent finish slots 15", 1, false, 0, 15 },
-	                   Variant{ "Simple, cap 30, shared finish lock", 1, false, 30, 0 },
-	                   Variant{ "Simple, cap 30, urgent finish slots 5", 1, false, 30, 5 },
-	                   Variant{ "Simple, cap 30, urgent finish slots 15", 1, false, 30, 15 } }) {
-		HarnessParams p = scaleParams(5.0, v.hold);
+	for (Variant v : { Variant{ "DDQueue today", 0, 0, 0, false },
+	                   Variant{ "DDQueue, priority-ordered finish lock", 0, 0, 0, true },
+	                   Variant{ "Simple, shared finish lock", 1, 0, 0, false },
+	                   Variant{ "Simple, urgent finish slots 15", 1, 0, 15, false },
+	                   Variant{ "Simple, priority-ordered finish lock", 1, 0, 0, true },
+	                   Variant{ "Simple, cap 30, shared finish lock", 1, 30, 0, false },
+	                   Variant{ "Simple, cap 30, urgent finish slots 15", 1, 30, 15, false },
+	                   Variant{ "Simple, cap 30, priority-ordered finish lock", 1, 30, 0, true } }) {
+		HarnessParams p = scaleParams(5.0, false);
 		p.numMoves = 10200;
 		p.urgentMoves = 200;
 		p.queueImpl = v.impl;
 		p.maxFetchedUnfinished = v.cap;
 		p.capCountsAll = v.impl == 1;
 		p.urgentFinishSlots = v.urgentFinishSlots;
+		p.priorityFinishLock = v.priorityLock;
 		p.timeoutSeconds = 6000;
 		HarnessResult r = co_await runHarness(p);
 		report(v.name, p, r);

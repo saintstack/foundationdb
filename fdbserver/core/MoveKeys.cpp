@@ -1859,6 +1859,7 @@ static Future<Void> finishMoveKeys(Database occ,
                                    std::vector<UID> destinationTeam,
                                    MoveKeysLock lock,
                                    FlowLock* finishMoveKeysParallelismLock,
+                                   int finishPriority,
                                    bool hasRemote,
                                    UID relocationIntervalId,
                                    std::map<UID, StorageServerInterface> tssMapping,
@@ -1902,7 +1903,8 @@ static Future<Void> finishMoveKeys(Database occ,
 					tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 
 					releaser.release();
-					co_await finishMoveKeysParallelismLock->take(TaskPriority::DataDistributionLaunch);
+					co_await finishMoveKeysParallelismLock->take(
+					    TaskPriority::DataDistributionLaunch, 1, finishPriority);
 					releaser = FlowLock::Releaser(*finishMoveKeysParallelismLock);
 
 					KeyRange currentKeys = KeyRangeRef(begin, keys.end);
@@ -2913,6 +2915,7 @@ static Future<Void> finishMoveShards(Database occ,
                                      std::vector<UID> destinationTeam,
                                      MoveKeysLock lock,
                                      FlowLock* finishMoveKeysParallelismLock,
+                                     int finishPriority,
                                      bool hasRemote,
                                      UID relocationIntervalId,
                                      std::map<UID, StorageServerInterface> tssMapping,
@@ -2959,7 +2962,7 @@ static Future<Void> finishMoveShards(Database occ,
 				tr.setOption(FDBTransactionOptions::LOCK_AWARE);
 
 				releaser.release();
-				co_await finishMoveKeysParallelismLock->take(TaskPriority::DataDistributionLaunch);
+				co_await finishMoveKeysParallelismLock->take(TaskPriority::DataDistributionLaunch, 1, finishPriority);
 				releaser = FlowLock::Releaser(*finishMoveKeysParallelismLock);
 
 				co_await checkMoveKeysLock(&tr, lock, ddEnabledState);
@@ -4129,6 +4132,7 @@ Future<Void> rawFinishMovement(Database occ,
 		                        params.destinationTeam,
 		                        params.lock,
 		                        params.finishMoveKeysParallelismLock,
+		                        params.finishPriority,
 		                        params.hasRemote,
 		                        params.relocationIntervalId,
 		                        tssMapping,
@@ -4143,6 +4147,7 @@ Future<Void> rawFinishMovement(Database occ,
 	                      params.destinationTeam,
 	                      params.lock,
 	                      params.finishMoveKeysParallelismLock,
+	                      params.finishPriority,
 	                      params.hasRemote,
 	                      params.relocationIntervalId,
 	                      tssMapping,

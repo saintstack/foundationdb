@@ -542,6 +542,48 @@ TEST_CASE("/flow/genericactors/HoldWhileReleasesCapturedState") {
 	ASSERT_EQ(lock.available(), 1);
 }
 
+TEST_CASE("/flow/genericactors/FlowLockWaiterPriority") {
+	FlowLock lock(1);
+	co_await lock.take();
+
+	// Higher priority is admitted first; equal priorities keep arrival order.
+	const std::pair<char, int> arrivals[] = { { 'A', 0 }, { 'B', 5 }, { 'C', 0 }, { 'D', 5 }, { 'E', 9 } };
+	std::vector<std::pair<char, Future<Void>>> waiters;
+	for (auto const& [name, priority] : arrivals) {
+		waiters.emplace_back(name, lock.take(TaskPriority::DefaultYield, 1, priority));
+	}
+	ASSERT_EQ(lock.waiters(), 5);
+
+	std::string order;
+	lock.release();
+	for (size_t i = 0; i < std::size(arrivals); i++) {
+		co_await delay(0.01);
+		for (auto& [name, granted] : waiters) {
+			if (granted.isReady() && order.find(name) == std::string::npos) {
+				order += name;
+				lock.release();
+				break;
+			}
+		}
+	}
+	ASSERT(order == "EBDAC");
+	ASSERT_EQ(lock.waiters(), 0);
+
+	// A cancelled waiter leaves the queue without disturbing the order of the others.
+	co_await lock.take();
+	Future<Void> low = lock.take(TaskPriority::DefaultYield, 1, 0);
+	Future<Void> high = lock.take(TaskPriority::DefaultYield, 1, 7);
+	Future<Void> mid = lock.take(TaskPriority::DefaultYield, 1, 3);
+	high.cancel();
+	lock.release();
+	co_await delay(0.01);
+	ASSERT(mid.isReady() && !low.isReady());
+	lock.release();
+	co_await delay(0.01);
+	ASSERT(low.isReady());
+	lock.release();
+}
+
 TEST_CASE("/flow/genericactors/ActiveCounterReleaserMove") {
 	class CopyTrackedCallback {
 		int& copies;
