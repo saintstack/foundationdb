@@ -24,6 +24,7 @@
 #include "fdbclient/StorageCheckpoint.h"
 #include "fdbclient/SystemData.h"
 #include "fdbrpc/simulator.h"
+#include "fdbserver/core/DDStateView.h"
 #include "fdbserver/core/MoveKeys.h"
 #include "fdbserver/core/TesterInterface.h"
 #include "fdbserver/tester/workloads.h"
@@ -132,6 +133,47 @@ struct DDRestartMovesWorkload : TestWorkload {
 		co_return *std::next(servers.begin(), deterministicRandom()->randomInt(0, servers.size()));
 	}
 
+	// Samples the typed state view while the server drains: the view must cover the keyspace without gaps, no shard may
+	// lose all its sources, and the excluded server's shard count is traced so the drain can be followed.
+	Future<Void> sampleStateView(Database cx, UID excludedId) {
+		while (true) {
+			ddstate::Snapshot snap = co_await ddstate::readSnapshot(cx);
+			std::map<ddstate::ConditionType, int> counts = ddstate::countByType(ddstate::evaluate(snap));
+			int onServer = 0;
+			bool contiguous = !snap.shards.empty() && snap.shards.front().range.begin == allKeys.begin &&
+			                  snap.shards.back().range.end == allKeys.end;
+			for (size_t i = 0; i < snap.shards.size(); i++) {
+				const auto& src = snap.shards[i].src;
+				onServer += std::find(src.begin(), src.end(), excludedId) != src.end();
+				contiguous = contiguous && (i == 0 || snap.shards[i - 1].range.end == snap.shards[i].range.begin);
+			}
+			TraceEvent("DDStateViewSample")
+			    .detail("Shards", snap.shards.size())
+			    .detail("OnExcludedServer", onServer)
+			    .detail("Moving", counts[ddstate::ConditionType::Moving])
+			    .detail("DataMoves", snap.dataMoves.size())
+			    .detail("NoSource", counts[ddstate::ConditionType::NoSource])
+			    .detail("Contiguous", contiguous);
+			if (!contiguous || counts[ddstate::ConditionType::NoSource] > 0) {
+				ok = false;
+				TraceEvent(SevError, "DDStateViewInvariantBroken")
+				    .detail("Contiguous", contiguous)
+				    .detail("NoSource", counts[ddstate::ConditionType::NoSource]);
+			}
+			co_await delay(2.0);
+		}
+	}
+
+	Future<Optional<UID>> excludedServerId(Database cx, AddressExclusion exclusion) {
+		ddstate::Snapshot snap = co_await ddstate::readSnapshot(cx);
+		for (const auto& server : snap.servers) {
+			if (exclusion.excludes(server.address)) {
+				co_return server.id;
+			}
+		}
+		co_return Optional<UID>();
+	}
+
 	Future<Void> workloadMain(Database cx) {
 		co_await delay(startDelay);
 		Optional<AddressExclusion> server = co_await pickServerToExclude(cx);
@@ -140,7 +182,9 @@ struct DDRestartMovesWorkload : TestWorkload {
 			co_return;
 		}
 		std::vector<AddressExclusion> exclusion{ server.get() };
+		Optional<UID> excludedId = co_await excludedServerId(cx, server.get());
 		co_await excludeServers(cx, exclusion);
+		Future<Void> sampler = excludedId.present() ? sampleStateView(cx, excludedId.get()) : Future<Void>(Never());
 
 		std::set<UID> persisted;
 		double deadline = now() + waitForMovesSeconds;
@@ -165,6 +209,18 @@ struct DDRestartMovesWorkload : TestWorkload {
 		}
 
 		co_await drain(cx, exclusion, persisted);
+		if (excludedId.present()) {
+			ddstate::Snapshot snap = co_await ddstate::readSnapshot(cx);
+			int stillOnServer = 0;
+			for (const auto& shard : snap.shards) {
+				stillOnServer += std::find(shard.src.begin(), shard.src.end(), excludedId.get()) != shard.src.end();
+			}
+			TraceEvent("DDStateViewFinal").detail("ShardsStillOnExcludedServer", stillOnServer);
+			if (stillOnServer > 0) {
+				ok = false;
+				TraceEvent(SevError, "DDStateViewPotentialNotZero").detail("Shards", stillOnServer);
+			}
+		}
 		co_await includeServers(cx, std::vector<AddressExclusion>(1));
 	}
 
