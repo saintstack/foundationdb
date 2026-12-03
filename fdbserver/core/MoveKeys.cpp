@@ -24,7 +24,6 @@
 #include "fdbclient/FDBOptions.g.h"
 #include "flow/CodeProbe.h"
 #include "flow/Error.h"
-#include "flow/Histogram.h"
 #include "flow/Trace.h"
 #include "flow/Util.h"
 #include "fdbrpc/FailureMonitor.h"
@@ -1853,15 +1852,6 @@ static Future<bool> reverifyKeysDestAndCommit(Transaction* tr,
 
 // Set keyServers[keys].src = keyServers[keys].dest and keyServers[keys].dest=[], return when successful
 // keyServers[k].dest must be the same for all k in keys
-// Every attempt of a finish stage takes the lock again, so this samples the queueing delay a move sees per attempt.
-static Future<Void> takeFinishLock(FlowLock* lock, int finishPriority) {
-	static Reference<Histogram> lockWait =
-	    Histogram::getHistogram("MoveKeys"_sr, "FinishLockWait"_sr, Histogram::Unit::milliseconds);
-	double start = now();
-	co_await lock->take(TaskPriority::DataDistributionLaunch, 1, finishPriority);
-	lockWait->sampleSeconds(now() - start);
-}
-
 // Set serverKeys[dest][keys] = true; serverKeys[src][keys] = false for all src not in dest
 // Should be cancelled and restarted if keyServers[keys].dest changes (?so this is no longer true?)
 static Future<Void> finishMoveKeys(Database occ,
@@ -1913,7 +1903,8 @@ static Future<Void> finishMoveKeys(Database occ,
 					tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 
 					releaser.release();
-					co_await takeFinishLock(finishMoveKeysParallelismLock, finishPriority);
+					co_await finishMoveKeysParallelismLock->take(
+					    TaskPriority::DataDistributionLaunch, 1, finishPriority);
 					releaser = FlowLock::Releaser(*finishMoveKeysParallelismLock);
 
 					KeyRange currentKeys = KeyRangeRef(begin, keys.end);
@@ -2971,7 +2962,7 @@ static Future<Void> finishMoveShards(Database occ,
 				tr.setOption(FDBTransactionOptions::LOCK_AWARE);
 
 				releaser.release();
-				co_await takeFinishLock(finishMoveKeysParallelismLock, finishPriority);
+				co_await finishMoveKeysParallelismLock->take(TaskPriority::DataDistributionLaunch, 1, finishPriority);
 				releaser = FlowLock::Releaser(*finishMoveKeysParallelismLock);
 
 				co_await checkMoveKeysLock(&tr, lock, ddEnabledState);
