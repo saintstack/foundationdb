@@ -71,6 +71,8 @@ struct HarnessParams {
 	int supersedeAfterRestart = 0; // after a restart, ask again, urgently, for this many shards that have a persisted move
 	int urgentMoves = 0; // > 0: the last urgentMoves shards are urgent repairs requested at urgentAt, the rest rebalances
 	double urgentAt = 200;
+	double urgentInterval = 0; // > 0: urgent repairs arrive one per interval instead of all at urgentAt, and the run
+	                           // continues until every move is done
 	double restartAt = 0; // > 0: replace the queue with a new one at this simulated time
 	double replaceInterval = 30.0; // after a restart, how often cancelled shards are asked for again
 };
@@ -92,6 +94,8 @@ struct HarnessResult {
 	int queuedAt2s = 0;
 	int peakMoving = 0, peakMovingFetchedUnfinished = 0; // counted by the fake, so the same for any queue
 	double urgentMeanLatency = 0, urgentMaxLatency = 0; // seconds from the urgent request to the move completing
+	int ordinaryDoneAtUrgentEnd = 0; // ordinary moves finished when the last urgent move finished
+	double ordinaryMaxFinishWait = 0; // longest any ordinary move waited for the finish stage
 	int urgentCompleted = 0;
 };
 
@@ -162,6 +166,7 @@ struct FakeCluster : NonCopyable {
 	std::vector<int> shardTeam;
 	std::vector<char> shardDone;
 	std::vector<double> shardDoneAt;
+	double ordinaryMaxFinishWait = 0;
 	std::map<Key, int> shardIndex;
 	std::map<UID, PersistedMove> persisted;
 	std::set<int> cancelledShards;
@@ -353,7 +358,11 @@ private:
 
 		{
 			WaitCounter waiting(&c->finishWaiting);
+			double waitStart = now();
 			co_await finishLock->take(TaskPriority::DefaultYield, 1, params.finishPriority);
+			if (shard < c->p.numMoves - c->p.urgentMoves) {
+				c->ordinaryMaxFinishWait = std::max(c->ordinaryMaxFinishWait, now() - waitStart);
+			}
 		}
 		FlowLock::Releaser releaser(*finishLock);
 		double service = c->p.finishSeconds;
@@ -626,9 +635,13 @@ Future<HarnessResult> runHarness(HarnessParams p) {
 		result.elapsedAfterRestart = now() - restartedAt;
 	} else if (p.urgentMoves > 0) {
 		co_await delay(p.urgentAt);
-		double injectedAt = now();
+		std::vector<double> requestedAt(p.numMoves, now());
 		for (int i = lowMoves; i < p.numMoves; i++) {
+			requestedAt[i] = now();
 			inc->requestMove(i, DataMovementReason::TEAM_1_LEFT);
+			if (p.urgentInterval > 0) {
+				co_await delay(p.urgentInterval);
+			}
 		}
 		auto urgentDone = [&] {
 			int n = 0;
@@ -641,9 +654,14 @@ Future<HarnessResult> runHarness(HarnessParams p) {
 			co_await delay(1.0);
 		}
 		result.urgentCompleted = urgentDone();
+		result.ordinaryDoneAtUrgentEnd = cluster.completed - result.urgentCompleted;
+		while (p.urgentInterval > 0 && cluster.completed < p.numMoves && now() - start < p.timeoutSeconds) {
+			co_await delay(5.0);
+		}
+		result.ordinaryMaxFinishWait = cluster.ordinaryMaxFinishWait;
 		for (int i = lowMoves; i < p.numMoves; i++) {
 			if (cluster.shardDone[i]) {
-				double latency = cluster.shardDoneAt[i] - injectedAt;
+				double latency = cluster.shardDoneAt[i] - requestedAt[i];
 				result.urgentMeanLatency += latency / p.urgentMoves;
 				result.urgentMaxLatency = std::max(result.urgentMaxLatency, latency);
 			}
@@ -670,6 +688,11 @@ void report(char const* name, HarnessParams const& p, HarnessResult const& r) {
 	if (p.urgentMoves > 0) {
 		std::cout << " | urgent: " << r.urgentCompleted << " of " << p.urgentMoves << " done, mean latency "
 		          << r.urgentMeanLatency << "s, max " << r.urgentMaxLatency << "s";
+		if (p.urgentInterval > 0) {
+			std::cout << "; ordinary done when urgent finished " << r.ordinaryDoneAtUrgentEnd
+			          << ", longest ordinary finish wait " << r.ordinaryMaxFinishWait << "s, all done in " << r.elapsed
+			          << "s";
+		}
 	}
 	if (p.restartAt > 0) {
 		std::cout << " | restart at " << p.restartAt << "s: done " << r.completedAtRestart << ", persisted "
@@ -1194,5 +1217,37 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Priority/UrgentFinishLock") {
 		p.timeoutSeconds = 6000;
 		HarnessResult r = co_await runHarness(p);
 		report(v.name, p, r);
+	}
+}
+
+// A steady stream of urgent repairs, below and above the finish stage's capacity (15 slots / 5 s = 3 finishes/s).
+// A priority-ordered finish lock must keep urgent latency bounded; ordinary moves may wait, but only while the stream
+// lasts: every move must still complete once it ends.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Priority/UrgentStream") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
+	struct Variant {
+		const char* name;
+		int impl;
+		bool priorityLock;
+		double interval;
+	};
+	for (double interval : { 1.0, 0.34, 0.2 }) {
+		for (Variant v : { Variant{ "DDQueue FIFO lock", 0, false, interval },
+		                   Variant{ "DDQueue priority lock", 0, true, interval },
+		                   Variant{ "Simple priority lock", 1, true, interval } }) {
+			HarnessParams p = scaleParams(5.0, false);
+			p.numMoves = 10600;
+			p.urgentMoves = 600;
+			p.urgentInterval = v.interval;
+			p.queueImpl = v.impl;
+			p.capCountsAll = v.impl == 1;
+			p.priorityFinishLock = v.priorityLock;
+			p.timeoutSeconds = 12000;
+			HarnessResult r = co_await runHarness(p);
+			std::string name = format("%s, urgent every %.2fs", v.name, v.interval);
+			report(name.c_str(), p, r);
+		}
 	}
 }
