@@ -415,6 +415,9 @@ function test_bulkdump_bulkload {
     if ! test_bulkdump_only_inspection "${local_build_dir}" "${local_scratch_dir}" "${local_url}" "${TAG}" "${credentials}"; then
       return 1
     fi
+    if ! test_modify_bulkdump_backup "${local_build_dir}" "${local_scratch_dir}" "${local_url}" "${TAG}" "${credentials}"; then
+      return 1
+    fi
   fi
 
   # Cleanup test data.
@@ -467,6 +470,56 @@ function test_bulkdump_only_inspection {
   log "describe and query handle a bulkdump-only backup"
 
   s3_cleanup_url "${local_build_dir}" "${local_scratch_dir}" "$(echo "${only_url}" | sed -e "s/ctest/data\/ctest/")" "${credentials}" || true
+}
+
+# fdbbackup modify on a running bulkdump backup. Changing its destination would split the SST dataset between the
+# two containers, so it is refused; changing the snapshot interval is not, and shows the refusal is not blanket.
+# $1 build directory, $2 scratch directory, $3 backup url, $4 tag, $5 blob credentials file
+function test_modify_bulkdump_backup {
+  local local_build_dir="${1}"
+  local local_scratch_dir="${2}"
+  local mod_url="${3/test_bulkdump_bulkload/test_bulkdump_modify}"
+  local other_url="${3/test_bulkdump_bulkload/test_bulkdump_modify_other}"
+  local mod_tag="${4}_modify"
+  local credentials="${5}"
+  local cluster_file="${local_scratch_dir}/loopback_cluster/fdb.cluster"
+
+  local start_args=("-t" "${mod_tag}" "-d" "${mod_url}" "-k" '"" \xff')
+  add_base_args start_args "${cluster_file}" "${local_scratch_dir}" "backup"
+  add_common_optional_args start_args "${credentials}" "bulkdump" ""
+  if ! "${local_build_dir}"/bin/fdbbackup start "${start_args[@]}"; then
+    err "Failed to start the bulkdump backup for the modify test"
+    return 1
+  fi
+
+  local modify_args=("-t" "${mod_tag}")
+  add_base_args modify_args "${cluster_file}" "${local_scratch_dir}" "backup"
+  add_common_optional_args modify_args "${credentials}" "" ""
+  # The refusal is logged at SevError by fdbbackup, which the harness's Severity=40 scan would count, so the
+  # refused command logs to a directory the scan skips.
+  local refused_args=("-t" "${mod_tag}" "-C" "${cluster_file}" "--log" "--logdir=${local_scratch_dir}/modify_refused_logs")
+  add_common_optional_args refused_args "${credentials}" "" ""
+  local output rc
+  mkdir -p "${local_scratch_dir}/modify_refused_logs"
+  set +e
+  output=$("${local_build_dir}"/bin/fdbbackup modify "${refused_args[@]}" -d "${other_url}" 2>&1)
+  rc=$?
+  set -e
+  if (( rc == 0 )) || ! output_contains "${output}" "Cannot change the destination of the bulkdump backup"; then
+    err "modify -d on a bulkdump backup was not refused (rc=${rc})"
+    echo "${output}"
+    "${local_build_dir}"/bin/fdbbackup abort -t "${mod_tag}" -C "${cluster_file}" --log --logdir="${local_scratch_dir}" || true
+    return 1
+  fi
+  if ! "${local_build_dir}"/bin/fdbbackup modify "${modify_args[@]}" -s 7200; then
+    err "modify -s on a bulkdump backup failed"
+    "${local_build_dir}"/bin/fdbbackup abort -t "${mod_tag}" -C "${cluster_file}" --log --logdir="${local_scratch_dir}" || true
+    return 1
+  fi
+  log "modify refuses a new destination for a bulkdump backup and still accepts -s"
+
+  "${local_build_dir}"/bin/fdbbackup abort -t "${mod_tag}" -C "${cluster_file}" --log --logdir="${local_scratch_dir}" || true
+  s3_cleanup_url "${local_build_dir}" "${local_scratch_dir}" "$(echo "${mod_url}" | sed -e "s/ctest/data\/ctest/")" "${credentials}" || true
 }
 
 # (test_encryption_mismatches now in tests_common.sh as test_encryption_mismatches_s3)

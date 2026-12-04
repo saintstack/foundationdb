@@ -2948,6 +2948,16 @@ Future<Void> modifyBackup(Database db, std::string tagName, BackupModifyOptions 
 			}
 
 			if (options.destURL.present()) {
+				// A bulkdump snapshot writes its SST files under the container the task finds in the config when it
+				// starts, so moving the container mid-backup splits the dataset between the two.
+				Optional<int> snapshotMode = co_await config.snapshotMode().get(tr);
+				if (snapshotMode.present() && snapshotMode.get() != 0) {
+					fprintf(stderr,
+					        "Cannot change the destination of the bulkdump backup on tag '%s': its snapshot files are "
+					        "written under the current destination.\n",
+					        tagName.c_str());
+					throw backup_error();
+				}
 				Reference<IBackupContainer> prevContainer =
 				    co_await config.backupContainer().getOrThrow(tr, Snapshot::False, backup_invalid_info());
 				std::string prevURL = prevContainer->getURL();
