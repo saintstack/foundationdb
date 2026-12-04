@@ -2335,7 +2335,7 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 				                                          doBulkLoading ? rd.bulkLoadTask.get().coreState
 				                                                        : Optional<BulkLoadTaskState>());
 			}
-			params->finishPriority = SERVER_KNOBS->DD_PRIORITY_ORDERED_FINISH_LOCK ? rd.priority : 0;
+			params->finishPriority = finishLockPriority(rd.isRestore(), rd.priority);
 			Future<Void> doMoveKeys = self->txnProcessor->moveKeys(*params);
 			Future<Void> pollHealth = signalledTransferComplete && !ddEnabledState->shardEncodeLocationMetadata()
 			                              ? Never()
@@ -2385,7 +2385,7 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 								                                              ? rd.bulkLoadTask.get().coreState
 								                                              : Optional<BulkLoadTaskState>());
 							}
-							params->finishPriority = SERVER_KNOBS->DD_PRIORITY_ORDERED_FINISH_LOCK ? rd.priority : 0;
+							params->finishPriority = finishLockPriority(rd.isRestore(), rd.priority);
 							doMoveKeys = self->txnProcessor->moveKeys(*params);
 						} else {
 							self->fetchKeysComplete.insert(rd);

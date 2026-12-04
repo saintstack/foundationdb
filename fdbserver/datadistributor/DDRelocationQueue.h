@@ -20,6 +20,7 @@
 #ifndef FOUNDATIONDB_DDRELOCATIONQUEUE_H
 #define FOUNDATIONDB_DDRELOCATIONQUEUE_H
 
+#include <limits>
 #include <numeric>
 
 #include "DataDistribution.h"
@@ -129,6 +130,16 @@ struct DDQueueInitParams {
 
 // Builds the relocation queue DD runs. Which implementation to build is decided here.
 Reference<IDDRelocationQueue> makeDDRelocationQueue(DDQueueInitParams const& params);
+
+// The order in which a move enters the finish stage when DD_PRIORITY_ORDERED_FINISH_LOCK is on: by DD priority, except
+// that a restored move goes first. It is the oldest work, already holds its destination assignment, and its own
+// priority is the lowest, so ordering it by that would make it finish after every move requested since the restart.
+inline int finishLockPriority(bool restored, int priority) {
+	if (!SERVER_KNOBS->DD_PRIORITY_ORDERED_FINISH_LOCK) {
+		return 0;
+	}
+	return restored ? std::numeric_limits<int>::max() : priority;
+}
 
 // The experimental second implementation, in DDRelocationQueueSimple.cpp.
 Reference<IDDRelocationQueue> makeDDSimpleRelocationQueue(DDQueueInitParams const& params);

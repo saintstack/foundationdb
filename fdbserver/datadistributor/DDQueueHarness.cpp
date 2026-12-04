@@ -89,6 +89,8 @@ struct HarnessResult {
 	int completedAtRestart = 0;
 	int cancelsAfterRestart = 0;
 	int peakInFlightAfterRestart = 0;
+	int resumedDone = 0; // shards that had a persisted move at the restart and are done by the end
+	double resumedMeanLatency = 0, resumedMaxLatency = 0; // seconds from the restart to those shards finishing
 	double elapsedAfterRestart = 0;
 	int inFlightAt2s = 0, inFlightAt10s = 0; // relocators running 2 s and 10 s after the new queue starts
 	int queuedAt2s = 0;
@@ -632,6 +634,17 @@ Future<HarnessResult> runHarness(HarnessParams p) {
 			co_await delay(5.0);
 		}
 		result.cancelsAfterRestart = cluster.cleanUps - cleanUpsAtRestart;
+		for (auto const& [id, m] : toResume) {
+			if (cluster.shardDone[m.shard] && cluster.shardDoneAt[m.shard] >= restartedAt) {
+				double latency = cluster.shardDoneAt[m.shard] - restartedAt;
+				result.resumedDone++;
+				result.resumedMeanLatency += latency;
+				result.resumedMaxLatency = std::max(result.resumedMaxLatency, latency);
+			}
+		}
+		if (result.resumedDone > 0) {
+			result.resumedMeanLatency /= result.resumedDone;
+		}
 		result.elapsedAfterRestart = now() - restartedAt;
 	} else if (p.urgentMoves > 0) {
 		co_await delay(p.urgentAt);
@@ -698,8 +711,10 @@ void report(char const* name, HarnessParams const& p, HarnessResult const& r) {
 		std::cout << " | restart at " << p.restartAt << "s: done " << r.completedAtRestart << ", persisted "
 		          << r.persistedAtRestart << ", cancelled after restart " << r.cancelsAfterRestart
 		          << ", InFlight at +2s " << r.inFlightAt2s << " (queued " << r.queuedAt2s << "), at +10s "
-		          << r.inFlightAt10s << ", peak InFlight after " << r.peakInFlightAfterRestart << ", took " << r.elapsedAfterRestart
-		          << "s more";
+		          << r.inFlightAt10s << ", peak InFlight after " << r.peakInFlightAfterRestart << ", took "
+		          << r.elapsedAfterRestart << "s more | resumed shards done " << r.resumedDone << " of "
+		          << r.persistedAtRestart << ", mean " << r.resumedMeanLatency << "s, max " << r.resumedMaxLatency
+		          << "s after the restart";
 	}
 	std::cout << "\n";
 }
@@ -1249,5 +1264,20 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Priority/UrgentStream") {
 			std::string name = format("%s, urgent every %.2fs", v.name, v.interval);
 			report(name.c_str(), p, r);
 		}
+	}
+}
+
+// Where restored moves finish. Everything else after a restart is requested at the unhealthy-team priority (a drain),
+// above a restored move's own priority, so a finish lock ordered by that priority makes the oldest moves finish last.
+TEST_CASE("/DataDistribution/DDQueue/Harness/Restart/FinishOrder") {
+	if (!scaleCasesEnabled()) {
+		co_return;
+	}
+	for (int variant = 0; variant < 2; variant++) {
+		HarnessParams p = restartParams(5.0, 0, /*hold=*/true);
+		p.adoptRestored = true;
+		p.priorityFinishLock = variant == 1;
+		HarnessResult r = co_await runHarness(p);
+		report(variant == 0 ? "Restart/FinishOrder/Fifo" : "Restart/FinishOrder/Priority", p, r);
 	}
 }

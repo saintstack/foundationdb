@@ -394,7 +394,7 @@ private:
 				                                                      self->ddEnabledState,
 				                                                      CancelConflictingDataMoves::False,
 				                                                      Optional<BulkLoadTaskState>());
-				params.finishPriority = SERVER_KNOBS->DD_PRIORITY_ORDERED_FINISH_LOCK ? e.priority : 0;
+				params.finishPriority = finishLockPriority(e.restored != nullptr, e.priority);
 				Future<Void> moving = self->txn->moveKeys(params);
 				Future<Void> fetchedFuture = fetched.getFuture();
 				while (true) {
