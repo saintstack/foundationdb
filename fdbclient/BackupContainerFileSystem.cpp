@@ -959,6 +959,14 @@ public:
 				    batches.begin(), batches.end(), [](const auto& a, const auto& b) { return a.version < b.version; });
 				s.beginVersion = bounds.first->version;
 				s.endVersion = bounds.second->version;
+				// The file name records no size for a bulkdump snapshot, so add up its SST files.
+				int64_t bytes = 0;
+				for (const auto& f : co_await bc->listFiles("bulkdump_data/" + job + "/")) {
+					if (bulkDumpFileVersion(f.first).present()) {
+						bytes += f.second;
+					}
+				}
+				s.totalSize = bytes;
 			} catch (Error& e) {
 				if (!unusableSnapshot(e)) {
 					throw;
