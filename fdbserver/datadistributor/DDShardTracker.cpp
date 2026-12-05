@@ -943,6 +943,38 @@ Future<Void> shardTracker(DataDistributionTracker::SafeAccessor self,
 	}
 }
 
+// Whether shardEvaluator() could split or merge this shard. A superset of its decision: a merge also needs a feasible
+// neighbour, which is left to the evaluator.
+bool shardNeedsEvaluator(DataDistributionTracker* self,
+                         KeyRangeRef keys,
+                         Reference<AsyncVar<Optional<ShardMetrics>>> const& shardSize) {
+	if (!shardSize->get().present() || !self->maxShardSize->get().present()) {
+		return false;
+	}
+	ShardSizeBounds shardBounds = getShardSizeBounds(keys, self->maxShardSize->get().get());
+	StorageMetrics const& stats = shardSize->get().get().metrics;
+	auto bandwidthStatus = getBandwidthStatus(stats);
+	const bool shouldSplit = stats.bytes > shardBounds.max.bytes ||
+	                         (bandwidthStatus == BandwidthStatusHigh && keys.begin < keyServersKeys.begin);
+	const bool mayMerge = stats.bytes < shardBounds.min.bytes && bandwidthStatus == BandwidthStatusLow;
+	return shouldSplit || mayMerge;
+}
+
+// shardTracker() for a shard that nearly always needs nothing: until a size change makes a split or merge possible only
+// this small loop is resident, not the evaluator and its futures.
+Future<Void> lazyShardTracker(DataDistributionTracker::SafeAccessor self,
+                              KeyRange keys,
+                              Reference<AsyncVar<Optional<ShardMetrics>>> shardSize) {
+	co_await yieldedFuture(self()->readyToStart.getFuture());
+	while (!shardNeedsEvaluator(self(), keys, shardSize)) {
+		co_await (shardSize->onChange() || yieldedFuture(self()->maxShardSize->onChange()));
+		// maxShardSize becomes present for all shards at once
+		co_await delay(0, TaskPriority::DataDistribution);
+	}
+	CODE_PROBE(true, "lazy shard tracker starts the evaluator");
+	co_await shardTracker(self, keys, shardSize);
+}
+
 void restartShardTrackers(DataDistributionTracker* self,
                           KeyRangeRef keys,
                           Optional<ShardMetrics> startingMetrics,
@@ -972,7 +1004,9 @@ void restartShardTrackers(DataDistributionTracker* self,
 
 		ShardTrackedData data;
 		data.stats = shardMetrics;
-		data.trackShard = shardTracker(DataDistributionTracker::SafeAccessor(self), ranges[i], shardMetrics);
+		data.trackShard = SERVER_KNOBS->DD_LAZY_SHARD_TRACKER
+		                      ? lazyShardTracker(DataDistributionTracker::SafeAccessor(self), ranges[i], shardMetrics)
+		                      : shardTracker(DataDistributionTracker::SafeAccessor(self), ranges[i], shardMetrics);
 		data.trackBytes =
 		    trackShardMetrics(DataDistributionTracker::SafeAccessor(self), ranges[i], shardMetrics, whenDDInit);
 		if (self->shardEncodeLocationMetadata && SERVER_KNOBS->DD_SHARD_USABLE_REGION_CHECK_RATE > 0 &&

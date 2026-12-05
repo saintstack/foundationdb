@@ -502,6 +502,9 @@ struct DrainFixture {
 		    IAsyncListener<RequestStream<RecruitStorageRequest>>::create(
 		        dbInfo, [](auto const& info) { return info.clusterInterface.recruitStorage; });
 		if (withTracker) {
+			if (getenv("DD_FULL_HARNESS_LAZY")) {
+				const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_LAZY_SHARD_TRACKER = true;
+			}
 			// The real shard tracker serves the queue's and the team collection's metrics requests itself. It
 			// signals readiness through trackerReady once it has sized the initial shards.
 			tracker = makeDDShardTracker(DataDistributionTrackerInitParams{
@@ -670,7 +673,8 @@ TEST_CASE("/DataDistribution/FullHarness/DrainExcludedServerWithTracker") {
 // The same drain at the sizes a real exclusion has, with the same invariants. Set DD_FULL_HARNESS_SCALE=1 to run it;
 // DD_FULL_HARNESS_SERVERS, _SHARDS and _EXCLUDE choose the size, _TRACKER=1 adds the real shard tracker, _PER_MACHINE
 // sets servers per machine (default 100 servers, 1500 shards, 1 excluded server). Excluded servers are spread evenly so
-// that no team loses more than one replica.
+// that no team loses more than one replica. With hundreds of machines a seed can abort on a trace buffer overflow: the
+// team collection's simulation-only branch that builds every possible machine team is drawn 10% of the time.
 TEST_CASE("/DataDistribution/FullHarness/DrainAtScale") {
 	if (!getenv("DD_FULL_HARNESS_SCALE")) {
 		co_return;
