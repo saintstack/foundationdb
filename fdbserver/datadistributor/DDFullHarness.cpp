@@ -24,6 +24,7 @@
 #include "DataDistribution.h"
 #include "DataDistributionTeam.h"
 #include "DDRelocationQueue.h"
+#include "DDShardTracker.h"
 #include "DDTeamCollection.h"
 #include "DDTxnProcessor.h"
 #include "fdbclient/DatabaseConfiguration.h"
@@ -32,6 +33,7 @@
 #include "fdbrpc/ReplicationPolicy.h"
 #include "fdbserver/core/DDStateView.h"
 #include "fdbserver/core/Knobs.h"
+#include "fdbserver/core/ShardSizing.h"
 #include "fdbserver/core/ServerDBInfo.h"
 #include "fdbserver/core/WaitFailure.h"
 #include "flow/CoroUtils.h"
@@ -58,17 +60,18 @@ Future<Void> serveFakeServer(StorageServerInterface ssi) {
 	}
 }
 
-StorageServerInterface makeFakeServer(int id, int zone) {
+// Servers on one machine share its zone and IP address and differ by port, as the processes of one host do.
+StorageServerInterface makeFakeServer(int id, int machine, int indexInMachine) {
 	StorageServerInterface ssi;
 	ssi.uniqueID = UID(id, 0);
-	ssi.locality.set("machineid"_sr, Standalone<StringRef>(format("m%d", id)));
-	ssi.locality.set("zoneid"_sr, Standalone<StringRef>(format("z%d", zone)));
+	ssi.locality.set("machineid"_sr, Standalone<StringRef>(format("m%d", machine)));
+	ssi.locality.set("zoneid"_sr, Standalone<StringRef>(format("z%d", machine)));
 	ssi.locality.set("data_hall"_sr, "h0"_sr);
 	ssi.initEndpoints();
 	// The team collection identifies a server by the address of its getValue endpoint and marks all but one of the
 	// servers that share an address undesired, so each fake server advertises its own. The other streams stay local.
 	ssi.getValue = PublicRequestStream<GetValueRequest>(
-	    Endpoint({ NetworkAddress(IPAddress(0x01010101 + id), 4500) }, UID(id, 1)));
+	    Endpoint({ NetworkAddress(IPAddress(0x01010101 + machine), 4500 + indexInMachine) }, UID(id, 1)));
 	return ssi;
 }
 
@@ -108,7 +111,7 @@ struct Fixture {
 		Reference<InitialDataDistribution> init = makeReference<InitialDataDistribution>();
 		init->mode = 1;
 		for (int i = 1; i <= 6; i++) {
-			servers.push_back(makeFakeServer(i, i));
+			servers.push_back(makeFakeServer(i, i, 0));
 			serving.push_back(serveFakeServer(servers.back()));
 			init->allServers.push_back(
 			    { servers.back(), ProcessClass(ProcessClass::StorageClass, ProcessClass::CommandLineSource) });
@@ -172,6 +175,7 @@ struct Fixture {
 struct Placement {
 	std::vector<Key> bounds; // shard i is [bounds[i], bounds[i + 1])
 	std::vector<std::vector<UID>> owners; // sorted servers holding each shard
+	int64_t shardBytes = 100000000; // inside the tracker's split and merge thresholds, so it asks for no moves
 	double fetchSeconds = 4.0;
 	double finishSeconds = 1.0;
 	int moves = 0;
@@ -223,6 +227,31 @@ public:
 		return Void();
 	}
 
+	// What a storage server answers the shard tracker: the shard's size once, then nothing until the size leaves the
+	// bounds the tracker derived from it.
+	Future<std::pair<Optional<StorageMetrics>, int>> waitStorageMetrics(KeyRange const&,
+	                                                                    StorageMetrics const& min,
+	                                                                    StorageMetrics const& max,
+	                                                                    StorageMetrics const&,
+	                                                                    int,
+	                                                                    int) const override {
+		StorageMetrics m;
+		m.bytes = placement->shardBytes;
+		if (!m.allLessOrEqual(max) || !min.allLessOrEqual(m)) {
+			return std::make_pair(Optional<StorageMetrics>(m), 1);
+		}
+		return Never();
+	}
+	Future<Standalone<VectorRef<KeyRef>>> splitStorageMetrics(KeyRange const&,
+	                                                          StorageMetrics const&,
+	                                                          StorageMetrics const&,
+	                                                          Optional<int> const&) const override {
+		return Never();
+	}
+	Future<Standalone<VectorRef<ReadHotRangeWithMetrics>>> getReadHotRanges(KeyRange const&) const override {
+		return Never();
+	}
+
 	Future<HealthMetrics> getHealthMetrics(bool detailed = false) const override { return HealthMetrics(); }
 	// "on" keeps the background rebalancers out, so only exclusion drives moves.
 	Future<Optional<Value>> readRebalanceDDIgnoreKey() const override { return Optional<Value>("on"_sr); }
@@ -253,6 +282,18 @@ Future<Void> keepAvailable(std::vector<StorageServerInterface> servers) {
 		}
 		co_await delay(1.0);
 	}
+}
+
+// A shard size the tracker leaves alone: above its merge threshold (a quarter of the maximum shard size) and below the
+// maximum, where the maximum itself grows with the square root of the database size, which is what these shards add up
+// to.
+int64_t untouchedShardBytes(int numShards) {
+	int64_t bytes = 100000000;
+	for (int i = 0; i < 8; i++) {
+		const int64_t maxSize = getMaxShardSize(static_cast<double>(numShards) * bytes);
+		bytes = (maxSize / SERVER_KNOBS->SHARD_BYTES_RATIO + maxSize) / 2;
+	}
+	return bytes;
 }
 
 Future<Void> serveFixedShardMetrics(FutureStream<GetMetricsRequest> requests) {
@@ -293,9 +334,17 @@ struct DrainFixture {
 	PromiseStream<GetTopKMetricsRequest> topKMetrics;
 	PromiseStream<Promise<int64_t>> averageShardBytes;
 	PromiseStream<Promise<int>> unhealthyCount;
-	Future<Void> tcRunning, queueRunning;
+	PromiseStream<GetMetricsListRequest> shardMetricsList;
+	PromiseStream<RebalanceStorageQueueRequest> triggerStorageQueueRebalance;
+	PromiseStream<BulkLoadShardRequest> triggerShardBulkLoading;
+	Promise<Void> trackerReady;
+	KeyRangeMap<ShardTrackedData> trackedShards;
+	bool trackerCancelled = false;
+	Reference<IDDShardTracker> tracker;
+	Future<Void> tcRunning, queueRunning, trackerRunning;
 
-	DrainFixture(int numServers, int numShards) {
+	// serversPerMachine servers share each machine and zone; a team takes one server from each of three machines.
+	DrainFixture(int numServers, int numShards, bool withTracker = false, int serversPerMachine = 1) {
 		const UID ddId(2, 2);
 		Database database = DatabaseContext::create(
 		    makeReference<AsyncVar<ClientDBInfo>>(), Never(), LocalityData(), EnableLocalityLoadBalance::False);
@@ -308,22 +357,29 @@ struct DrainFixture {
 
 		Reference<InitialDataDistribution> init = makeReference<InitialDataDistribution>();
 		init->mode = 1;
-		for (int i = 1; i <= numServers; i++) {
-			servers.push_back(makeFakeServer(i, i));
+		const int numMachines = (numServers + serversPerMachine - 1) / serversPerMachine;
+		ASSERT(numMachines >= 3);
+		for (int i = 0; i < numServers; i++) {
+			servers.push_back(makeFakeServer(i + 1, i / serversPerMachine, i % serversPerMachine));
 			actors.push_back(serveFakeServer(servers.back()));
 			init->allServers.push_back(
 			    { servers.back(), ProcessClass(ProcessClass::StorageClass, ProcessClass::CommandLineSource) });
 		}
 
+		placement.shardBytes = untouchedShardBytes(numShards);
 		placement.bounds.push_back(allKeys.begin);
 		for (int i = 1; i < numShards; i++) {
 			placement.bounds.push_back(Key(format("k%08d", i)));
 		}
 		placement.bounds.push_back(allKeys.end);
 		for (int i = 0; i < numShards; i++) {
-			std::vector<UID> team = { servers[i % numServers].id(),
-				                      servers[(i + 1) % numServers].id(),
-				                      servers[(i + 2) % numServers].id() };
+			const int slot = (i / numMachines) % serversPerMachine;
+			auto serverOn = [&](int machine) {
+				return std::min(numServers - 1, (machine % numMachines) * serversPerMachine + slot);
+			};
+			std::vector<UID> team = { servers[serverOn(i)].id(),
+				                      servers[serverOn(i + 1)].id(),
+				                      servers[serverOn(i + 2)].id() };
 			std::sort(team.begin(), team.end());
 			placement.owners.push_back(team);
 			init->primaryTeams.insert(team);
@@ -361,13 +417,15 @@ struct DrainFixture {
 
 		std::vector<TeamCollectionInterface> teamCollections(1);
 		teamCollections[0] = tci;
+		auto physicalShards = makeReference<PhysicalShardCollection>(txn);
+		auto bulkLoadTasks = makeReference<BulkLoadTaskCollection>(ddId);
 		queue = makeDDRelocationQueue(DDQueueInitParams{ ddId,
 		                                                 lock,
 		                                                 txn,
 		                                                 teamCollections,
 		                                                 shardsAffected,
-		                                                 makeReference<PhysicalShardCollection>(txn),
-		                                                 makeReference<BulkLoadTaskCollection>(ddId),
+		                                                 physicalShards,
+		                                                 bulkLoadTasks,
 		                                                 averageShardBytes,
 		                                                 3,
 		                                                 3,
@@ -376,13 +434,39 @@ struct DrainFixture {
 		                                                 shardMetrics,
 		                                                 topKMetrics });
 		actors.push_back(keepAvailable(servers));
-		actors.push_back(serveFixedShardMetrics(shardMetrics.getFuture()));
-		actors.push_back(serveFixedAverageShardBytes(averageShardBytes.getFuture()));
+		if (!withTracker) {
+			actors.push_back(serveFixedShardMetrics(shardMetrics.getFuture()));
+			actors.push_back(serveFixedAverageShardBytes(averageShardBytes.getFuture()));
+		}
 		queueRunning = queue->run(processingUnhealthy, processingWiggle, unhealthyCount.getFuture(), &ddEnabledState);
 
 		Reference<IAsyncListener<RequestStream<RecruitStorageRequest>>> recruitStorage =
 		    IAsyncListener<RequestStream<RecruitStorageRequest>>::create(
 		        dbInfo, [](auto const& info) { return info.clusterInterface.recruitStorage; });
+		if (withTracker) {
+			// The real shard tracker serves the queue's and the team collection's metrics requests itself. It
+			// signals readiness through trackerReady once it has sized the initial shards.
+			tracker = makeDDShardTracker(DataDistributionTrackerInitParams{
+			    .db = txn,
+			    .distributorId = ddId,
+			    .readyToStart = trackerReady,
+			    .output = relocations,
+			    .shardsAffectedByTeamFailure = shardsAffected,
+			    .physicalShardCollection = physicalShards,
+			    .bulkLoadTaskCollection = bulkLoadTasks,
+			    .anyZeroHealthyTeams = zeroHealthyTeams,
+			    .shards = &trackedShards,
+			    .trackerCancelled = &trackerCancelled,
+			    .usableRegions = 1,
+			    .shardEncodeLocationMetadata = ddEnabledState.shardEncodeLocationMetadata() });
+			trackerRunning = tracker->run(init,
+			                              shardMetrics.getFuture(),
+			                              topKMetrics.getFuture(),
+			                              shardMetricsList.getFuture(),
+			                              averageShardBytes.getFuture(),
+			                              triggerStorageQueueRebalance.getFuture(),
+			                              triggerShardBulkLoading.getFuture());
+		}
 		tcRunning = tc->run(init, tci, recruitStorage, ddEnabledState);
 	}
 
@@ -408,6 +492,7 @@ struct DrainFixture {
 
 	Future<Void> shutdown() {
 		queueRunning.cancel();
+		trackerRunning.cancel();
 		tcRunning.cancel();
 		return delay(2.0);
 	}
@@ -488,9 +573,46 @@ TEST_CASE("/DataDistribution/FullHarness/DrainExcludedServer") {
 	co_await f.shutdown();
 }
 
+// The real shard tracker joins: it sizes every shard through the fake storage servers' answers and serves the queue's
+// and the team collection's metrics requests. At a size inside its thresholds it must ask for no moves of its own, so
+// the drain moves exactly the shards that were on the excluded server.
+TEST_CASE("/DataDistribution/FullHarness/DrainExcludedServerWithTracker") {
+	DrainFixture f(12, 60, /*withTracker=*/true);
+	co_await delay(30.0);
+	const UID excluded = f.servers[0].id();
+	const int held = f.placement.shardsOn(excluded);
+	ASSERT(held > 0);
+	ASSERT_EQ(f.placement.moves, 0);
+	ASSERT(!f.trackerRunning.isReady());
+
+	const NetworkAddress address = f.servers[0].address();
+	f.tc->setExcluded(AddressExclusion(address.ip, address.port));
+	const double drainStart = now();
+	while (f.placement.shardsOn(excluded) > 0 && now() - drainStart < 900.0) {
+		co_await delay(1.0);
+	}
+	ASSERT_EQ(f.placement.shardsOn(excluded), 0);
+	// Give a stray merge or split time to show up before counting.
+	co_await delay(60.0);
+	ASSERT_EQ(f.placement.moves, held);
+	ASSERT(!f.trackerRunning.isReady());
+
+	std::map<ddstate::ConditionType, int> conditions =
+	    ddstate::countByType(ddstate::evaluate(f.snapshot({ excluded }), /*expectedTeamSize=*/3));
+	for (ddstate::ConditionType bad : { ddstate::ConditionType::NoSource,
+	                                    ddstate::ConditionType::UnknownServer,
+	                                    ddstate::ConditionType::UnderReplicated,
+	                                    ddstate::ConditionType::OnExcludedServer,
+	                                    ddstate::ConditionType::ExcludedDestination }) {
+		ASSERT_EQ(conditions.count(bad), 0);
+	}
+	co_await f.shutdown();
+}
+
 // The same drain at the sizes a real exclusion has, with the same invariants. Set DD_FULL_HARNESS_SCALE=1 to run it;
-// DD_FULL_HARNESS_SERVERS, _SHARDS and _EXCLUDE choose the size (default 100 servers, 1500 shards, 1 excluded server).
-// Excluded servers are spread evenly so that no team loses more than one replica.
+// DD_FULL_HARNESS_SERVERS, _SHARDS and _EXCLUDE choose the size, _TRACKER=1 adds the real shard tracker, _PER_MACHINE
+// sets servers per machine (default 100 servers, 1500 shards, 1 excluded server). Excluded servers are spread evenly so
+// that no team loses more than one replica.
 TEST_CASE("/DataDistribution/FullHarness/DrainAtScale") {
 	if (!getenv("DD_FULL_HARNESS_SCALE")) {
 		co_return;
@@ -501,11 +623,15 @@ TEST_CASE("/DataDistribution/FullHarness/DrainAtScale") {
 	const int numServers = envInt("DD_FULL_HARNESS_SERVERS", 100);
 	const int numShards = envInt("DD_FULL_HARNESS_SHARDS", 1500);
 	const int numExcluded = envInt("DD_FULL_HARNESS_EXCLUDE", 1);
+	const bool withTracker = envInt("DD_FULL_HARNESS_TRACKER", 0) != 0;
+	const int perMachine = envInt("DD_FULL_HARNESS_PER_MACHINE", 1);
 
 	const double wallStart = timer();
-	DrainFixture f(numServers, numShards);
+	DrainFixture f(numServers, numShards, withTracker, perMachine);
 	co_await delay(30.0);
 	const double builtAt = timer() - wallStart;
+	std::cout << "fixture built and warmed up: wall " << builtAt << " s, shard size "
+	          << f.placement.shardBytes / 1000000 << " MB" << std::endl;
 
 	std::vector<UID> excluded;
 	int held = 0;
@@ -524,11 +650,19 @@ TEST_CASE("/DataDistribution/FullHarness/DrainAtScale") {
 	};
 	const double drainStart = now();
 	const double drainWallStart = timer();
+	double lastReport = drainStart;
 	while (stillOnExcluded() > 0 && now() - drainStart < 20000.0) {
 		co_await delay(1.0);
+		if (now() - lastReport >= 20.0) {
+			lastReport = now();
+			std::cout << "  +" << now() - drainStart << " sim s, wall " << timer() - drainWallStart << " s: moves "
+			          << f.placement.moves << " of " << held << ", still on excluded " << stillOnExcluded()
+			          << std::endl;
+		}
 	}
-	std::cout << numServers << " servers, " << numShards << " shards, " << numExcluded << " excluded: drained " << held
-	          << " shards in " << now() - drainStart << " simulated s with " << f.placement.moves
+	std::cout << numServers << " servers, " << numShards << " shards, " << numExcluded << " excluded, " << perMachine
+	          << " per machine" << (withTracker ? ", real shard tracker" : "") << ": drained " << held << " shards in "
+	          << now() - drainStart << " simulated s with " << f.placement.moves
 	          << " moves; wall clock: team collection ready after " << builtAt << " s, drain "
 	          << timer() - drainWallStart << " s\n";
 	if (stillOnExcluded() > 0 && getenv("DD_FULL_HARNESS_KEEP_TRACE")) {
