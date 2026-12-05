@@ -378,6 +378,7 @@ public:
 	                                         // moves (0: share one lock)
 	bool DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING; // simple queue only: DD_MAX_FETCHED_UNFINISHED counts every launched, unfinished move
 	bool DD_RELEASE_INIT_DATA; // free the init snapshot once startup is done
+	bool DD_LAZY_SHARD_TRACKER; // run a shard's split/merge evaluator only once its size could need one
 	int DD_FETCH_SOURCE_PARALLELISM;
 	int DD_MERGE_LIMIT;
 	double DD_SHARD_METRICS_TIMEOUT;

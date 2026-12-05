@@ -489,6 +489,7 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( DD_PRIORITY_ORDERED_FINISH_LOCK,                     false );
 	init( DD_SIMPLE_QUEUE_URGENT_FINISH_SLOTS,                     0 );
 	init( DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING,               false );
+	init( DD_LAZY_SHARD_TRACKER,                                false ); if( randomize && buggify() ) DD_LAZY_SHARD_TRACKER = true;
 	init( DD_RELEASE_INIT_DATA,                                 false ); if( randomize && buggify() ) DD_RELEASE_INIT_DATA = true;
 	init( DD_FETCH_SOURCE_PARALLELISM,                          1000 ); if( randomize && buggify() ) DD_FETCH_SOURCE_PARALLELISM = 1;
 	init( DD_MERGE_LIMIT,                                       2000 ); if( randomize && buggify() ) DD_MERGE_LIMIT = 2;
