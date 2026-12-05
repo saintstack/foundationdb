@@ -785,6 +785,7 @@ public:
 
 	static Future<Void> removeDataMoveTombstoneBackground(Reference<DataDistributor> self) {
 		static auto* counters = makeCounters("/dd/removeDataMoveTombstone");
+		const std::vector<UID> tombstones = self->initData->toCleanDataMoveTombstone;
 		UID currentID;
 		try {
 			Database cx = openDBOnServer(self->dbInfo, TaskPriority::DefaultEndpoint, LockAware::True);
@@ -795,7 +796,7 @@ public:
 				try {
 					tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 					tr.setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
-					for (UID& dataMoveID : self->initData->toCleanDataMoveTombstone) {
+					for (const UID& dataMoveID : tombstones) {
 						currentID = dataMoveID;
 						tr.clear(dataMoveKeyFor(currentID));
 						TraceEvent(SevDebug, "RemoveDataMoveTombstone", self->ddId).detail("DataMoveID", currentID);
@@ -3417,6 +3418,11 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 			}
 
 			addDataDistributionActors(self, actors);
+
+			if (SERVER_KNOBS->DD_RELEASE_INIT_DATA) {
+				// The tracker and the team collections took their own references when they started.
+				self->initData.clear();
+			}
 
 			actors.push_back(monitorShardEncodeKnob(self->ddId));
 

@@ -37,6 +37,7 @@
 #include "fdbserver/core/ServerDBInfo.h"
 #include "fdbserver/core/WaitFailure.h"
 #include "flow/CoroUtils.h"
+#include "flow/SimpleCounter.h"
 #include "flow/UnitTest.h"
 
 namespace {
@@ -314,11 +315,43 @@ Future<Void> serveFixedAverageShardBytes(FutureStream<Promise<int64_t>> requests
 
 // When set, the fixture records the resident set size after each build stage so the memory of one placement copy can be
 // read as the difference between two stages.
-std::vector<std::pair<std::string, uint64_t>>* memoryStages = nullptr;
+struct MemoryStage {
+	std::string name;
+	uint64_t resident;
+	std::vector<std::pair<int, long long>> fastAllocatorInUse; // size class -> bytes taken from the OS and not free
+	int64_t liveLargeObjects; // allocations above the fast allocator's largest class (coroutine frames, futures)
+	int64_t liveLargeBytes;
+};
+
+int64_t simpleCounterValue(const char* name) {
+	for (SimpleCounter<int64_t>* counter : SimpleCounter<int64_t>::getCounters()) {
+		if (counter->name() == name) {
+			return counter->get();
+		}
+	}
+	return 0;
+}
+
+std::vector<MemoryStage>* memoryStages = nullptr;
+
+MemoryStage takeMemoryStage(std::string name) {
+	MemoryStage stage{
+		std::move(name),
+		getResidentMemoryUsage(),
+		{},
+		simpleCounterValue("/flow/fastalloc/newCalls") - simpleCounterValue("/flow/fastalloc/deleteCalls"),
+		simpleCounterValue("/flow/fastalloc/newBytes") - simpleCounterValue("/flow/fastalloc/deleteBytes")
+	};
+	forEachFastAllocatorSize([&]<int Size>() {
+		stage.fastAllocatorInUse.emplace_back(
+		    Size, FastAllocator<Size>::getTotalMemory() - FastAllocator<Size>::getApproximateMemoryUnused());
+	});
+	return stage;
+}
 
 void markMemory(const char* stage) {
 	if (memoryStages) {
-		memoryStages->emplace_back(stage, getResidentMemoryUsage());
+		memoryStages->push_back(takeMemoryStage(stage));
 	}
 }
 
@@ -652,7 +685,7 @@ TEST_CASE("/DataDistribution/FullHarness/DrainAtScale") {
 	const int perMachine = envInt("DD_FULL_HARNESS_PER_MACHINE", 1);
 
 	const double wallStart = timer();
-	std::vector<std::pair<std::string, uint64_t>> stages;
+	std::vector<MemoryStage> stages;
 	if (getenv("DD_FULL_HARNESS_MEMORY")) {
 		memoryStages = &stages;
 	}
@@ -660,8 +693,8 @@ TEST_CASE("/DataDistribution/FullHarness/DrainAtScale") {
 	memoryStages = nullptr;
 	co_await delay(30.0);
 	if (!stages.empty()) {
-		stages.emplace_back(std::string("team collection, queue") + (withTracker ? ", tracker" : "") + " running",
-		                    getResidentMemoryUsage());
+		stages.push_back(
+		    takeMemoryStage(std::string("team collection, queue") + (withTracker ? ", tracker" : "") + " running"));
 	}
 	const double builtAt = timer() - wallStart;
 	std::cout << "fixture built and warmed up: wall " << builtAt << " s, shard size "
@@ -707,11 +740,28 @@ TEST_CASE("/DataDistribution/FullHarness/DrainAtScale") {
 	ASSERT_EQ(stillOnExcluded(), 0);
 	if (!stages.empty()) {
 		co_await delay(60.0);
-		stages.emplace_back("after drain", getResidentMemoryUsage());
+		stages.push_back(takeMemoryStage("after drain"));
 		for (size_t i = 1; i < stages.size(); i++) {
-			const double deltaBytes = static_cast<double>(stages[i].second) - static_cast<double>(stages[i - 1].second);
-			std::cout << "  memory: " << stages[i].first << ": " << stages[i].second / 1000000 << " MB, +"
+			const double deltaBytes =
+			    static_cast<double>(stages[i].resident) - static_cast<double>(stages[i - 1].resident);
+			std::cout << "  memory: " << stages[i].name << ": " << stages[i].resident / 1000000 << " MB, +"
 			          << deltaBytes / 1000000 << " MB, " << deltaBytes / numShards << " B/shard" << std::endl;
+			double fastBytes = 0;
+			for (size_t c = 0; c < stages[i].fastAllocatorInUse.size(); c++) {
+				const double d = static_cast<double>(stages[i].fastAllocatorInUse[c].second -
+				                                     stages[i - 1].fastAllocatorInUse[c].second);
+				fastBytes += d;
+				if (std::abs(d) >= 1e6) {
+					std::cout << "    fast allocator " << stages[i].fastAllocatorInUse[c].first
+					          << " B class: " << d / numShards << " B/shard\n";
+				}
+			}
+			std::cout << "    fast allocator total " << fastBytes / numShards << " B/shard, other (malloc, stacks) "
+			          << (deltaBytes - fastBytes) / numShards << " B/shard; allocations above 256 B: "
+			          << static_cast<double>(stages[i].liveLargeObjects - stages[i - 1].liveLargeObjects) / numShards
+			          << " per shard, "
+			          << static_cast<double>(stages[i].liveLargeBytes - stages[i - 1].liveLargeBytes) / numShards
+			          << " B/shard" << std::endl;
 		}
 	}
 
