@@ -312,6 +312,16 @@ Future<Void> serveFixedAverageShardBytes(FutureStream<Promise<int64_t>> requests
 	}
 }
 
+// When set, the fixture records the resident set size after each build stage so the memory of one placement copy can be
+// read as the difference between two stages.
+std::vector<std::pair<std::string, uint64_t>>* memoryStages = nullptr;
+
+void markMemory(const char* stage) {
+	if (memoryStages) {
+		memoryStages->emplace_back(stage, getResidentMemoryUsage());
+	}
+}
+
 // The real team collection and the real relocation queue over fake servers: every server has its own zone, shards are
 // held by consecutive-server teams, and exclusion is injected through the team collection.
 struct DrainFixture {
@@ -355,6 +365,7 @@ struct DrainFixture {
 		conf.storagePolicy = makeReference<PolicyAcross>(3, "zoneid", makeReference<PolicyOne>());
 		conf.usableRegions = 1;
 
+		markMemory("start");
 		Reference<InitialDataDistribution> init = makeReference<InitialDataDistribution>();
 		init->mode = 1;
 		const int numMachines = (numServers + serversPerMachine - 1) / serversPerMachine;
@@ -366,12 +377,15 @@ struct DrainFixture {
 			    { servers.back(), ProcessClass(ProcessClass::StorageClass, ProcessClass::CommandLineSource) });
 		}
 
+		markMemory("fake servers");
+
 		placement.shardBytes = untouchedShardBytes(numShards);
 		placement.bounds.push_back(allKeys.begin);
 		for (int i = 1; i < numShards; i++) {
 			placement.bounds.push_back(Key(format("k%08d", i)));
 		}
 		placement.bounds.push_back(allKeys.end);
+		placement.owners.reserve(numShards);
 		for (int i = 0; i < numShards; i++) {
 			const int slot = (i / numMachines) % serversPerMachine;
 			auto serverOn = [&](int machine) {
@@ -382,15 +396,26 @@ struct DrainFixture {
 				                      servers[serverOn(i + 2)].id() };
 			std::sort(team.begin(), team.end());
 			placement.owners.push_back(team);
-			init->primaryTeams.insert(team);
+		}
+		markMemory("fake keyspace (bounds, owners)");
+
+		init->shards.reserve(numShards + 1);
+		for (int i = 0; i < numShards; i++) {
+			init->primaryTeams.insert(placement.owners[i]);
 			DDShardInfo info(placement.bounds[i]);
-			info.primarySrc = team;
+			info.primarySrc = placement.owners[i];
 			init->shards.push_back(info);
-			shardsAffected->defineShard(placement.range(i));
-			shardsAffected->moveShard(placement.range(i), { ShardsAffectedByTeamFailure::Team(team, true) });
-			shardsAffected->finishMove(placement.range(i));
 		}
 		init->shards.push_back(DDShardInfo(allKeys.end));
+		markMemory("initData");
+
+		for (int i = 0; i < numShards; i++) {
+			shardsAffected->defineShard(placement.range(i));
+			shardsAffected->moveShard(placement.range(i),
+			                          { ShardsAffectedByTeamFailure::Team(placement.owners[i], true) });
+			shardsAffected->finishMove(placement.range(i));
+		}
+		markMemory("ShardsAffectedByTeamFailure");
 
 		tc = makeReference<HarnessTeamCollection>(
 		    DDTeamCollectionInitParams{ txn,
@@ -627,8 +652,17 @@ TEST_CASE("/DataDistribution/FullHarness/DrainAtScale") {
 	const int perMachine = envInt("DD_FULL_HARNESS_PER_MACHINE", 1);
 
 	const double wallStart = timer();
+	std::vector<std::pair<std::string, uint64_t>> stages;
+	if (getenv("DD_FULL_HARNESS_MEMORY")) {
+		memoryStages = &stages;
+	}
 	DrainFixture f(numServers, numShards, withTracker, perMachine);
+	memoryStages = nullptr;
 	co_await delay(30.0);
+	if (!stages.empty()) {
+		stages.emplace_back(std::string("team collection, queue") + (withTracker ? ", tracker" : "") + " running",
+		                    getResidentMemoryUsage());
+	}
 	const double builtAt = timer() - wallStart;
 	std::cout << "fixture built and warmed up: wall " << builtAt << " s, shard size "
 	          << f.placement.shardBytes / 1000000 << " MB" << std::endl;
@@ -671,6 +705,15 @@ TEST_CASE("/DataDistribution/FullHarness/DrainAtScale") {
 		co_await Future<Void>(Never());
 	}
 	ASSERT_EQ(stillOnExcluded(), 0);
+	if (!stages.empty()) {
+		co_await delay(60.0);
+		stages.emplace_back("after drain", getResidentMemoryUsage());
+		for (size_t i = 1; i < stages.size(); i++) {
+			const double deltaBytes = static_cast<double>(stages[i].second) - static_cast<double>(stages[i - 1].second);
+			std::cout << "  memory: " << stages[i].first << ": " << stages[i].second / 1000000 << " MB, +"
+			          << deltaBytes / 1000000 << " MB, " << deltaBytes / numShards << " B/shard" << std::endl;
+		}
+	}
 
 	// Every excluded server is gone from the model, so the state view must show nothing that needs attention.
 	ddstate::Snapshot snap = f.snapshot(excluded);
