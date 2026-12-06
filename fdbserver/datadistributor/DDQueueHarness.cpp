@@ -558,7 +558,44 @@ Future<Void> replaceCancelled(FakeCluster* cluster, Incarnation* inc) {
 	}
 }
 
+// The harness sets knobs for its run; later tests in the same process must see the values they started with.
+struct KnobRestorer {
+	ServerKnobs* knobs = const_cast<ServerKnobs*>(SERVER_KNOBS);
+	int maxPipelineMoves = knobs->DD_MAX_PIPELINE_MOVES;
+	bool shardEncoded = knobs->SHARD_ENCODE_LOCATION_METADATA;
+	bool physicalShard = knobs->ENABLE_DD_PHYSICAL_SHARD;
+	bool restoredChecksSrc = knobs->DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS;
+	bool adoptRestored = knobs->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE;
+	int queueImpl = knobs->DD_RELOCATION_QUEUE_IMPLEMENTATION;
+	bool simpleTiers = knobs->DD_SIMPLE_QUEUE_PRIORITY_TIERS;
+	bool capCountsAll = knobs->DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING;
+	int urgentFinishSlots = knobs->DD_SIMPLE_QUEUE_URGENT_FINISH_SLOTS;
+	bool priorityFinishLock = knobs->DD_PRIORITY_ORDERED_FINISH_LOCK;
+	int moveKeysParallelism = knobs->DD_MOVE_KEYS_PARALLELISM;
+	int rebalanceParallelism = knobs->DD_REBALANCE_PARALLELISM;
+	bool holdBusyness = knobs->DD_HOLD_BUSYNESS_UNTIL_COMPLETE;
+	int maxFetchedUnfinished = knobs->DD_MAX_FETCHED_UNFINISHED;
+
+	~KnobRestorer() {
+		knobs->DD_MAX_PIPELINE_MOVES = maxPipelineMoves;
+		knobs->SHARD_ENCODE_LOCATION_METADATA = shardEncoded;
+		knobs->ENABLE_DD_PHYSICAL_SHARD = physicalShard;
+		knobs->DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS = restoredChecksSrc;
+		knobs->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE = adoptRestored;
+		knobs->DD_RELOCATION_QUEUE_IMPLEMENTATION = queueImpl;
+		knobs->DD_SIMPLE_QUEUE_PRIORITY_TIERS = simpleTiers;
+		knobs->DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING = capCountsAll;
+		knobs->DD_SIMPLE_QUEUE_URGENT_FINISH_SLOTS = urgentFinishSlots;
+		knobs->DD_PRIORITY_ORDERED_FINISH_LOCK = priorityFinishLock;
+		knobs->DD_MOVE_KEYS_PARALLELISM = moveKeysParallelism;
+		knobs->DD_REBALANCE_PARALLELISM = rebalanceParallelism;
+		knobs->DD_HOLD_BUSYNESS_UNTIL_COMPLETE = holdBusyness;
+		knobs->DD_MAX_FETCHED_UNFINISHED = maxFetchedUnfinished;
+	}
+};
+
 Future<HarnessResult> runHarness(HarnessParams p) {
+	KnobRestorer knobRestorer;
 	if (getenv("DD_QUEUE_HARNESS_SCALE") != nullptr) {
 		// The scale cases trace far more lines than flow allows a process by default.
 		const_cast<FlowKnobs*>(FLOW_KNOBS)->MAX_TRACE_LINES = 1000000000;
