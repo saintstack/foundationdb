@@ -151,6 +151,24 @@ std::pair<ShardSizeBounds, bool> calculateShardSizeBounds(
 	return { bounds, readHotShard };
 }
 
+// Asks for the missing region to be populated when the shard has fewer teams than usable regions.
+void checkShardUsableRegions(DataDistributionTracker* self, KeyRangeRef keys) {
+	auto [newTeam, previousTeam] = self->shardsAffectedByTeamFailure->getTeamsForFirstShard(keys);
+	if (newTeam.size() < self->usableRegions) {
+		CODE_PROBE(true, "a shard has fewer teams than usable regions");
+		TraceEvent(SevWarn, "ShardUsableRegionMismatch", self->distributorId)
+		    .suppressFor(5.0)
+		    .detail("NewTeamSize", newTeam.size())
+		    .detail("PreviousTeamSize", previousTeam.size())
+		    .detail("NewServers", describe(newTeam))
+		    .detail("PreviousServers", describe(previousTeam))
+		    .detail("UsableRegion", self->usableRegions)
+		    .detail("Shard", keys);
+		RelocateShard rs(keys, DataMovementReason::POPULATE_REGION, RelocateReason::OTHER);
+		self->output.send(rs);
+	}
+}
+
 Future<Void> shardUsableRegions(DataDistributionTracker::SafeAccessor self, KeyRange keys) {
 	ASSERT(self()->shardEncodeLocationMetadata);
 	ASSERT(SERVER_KNOBS->DD_SHARD_USABLE_REGION_CHECK_RATE > 0);
@@ -158,18 +176,30 @@ Future<Void> shardUsableRegions(DataDistributionTracker::SafeAccessor self, KeyR
 	double expectedCompletionSeconds = self()->shards->size() * 1.0 / SERVER_KNOBS->DD_SHARD_USABLE_REGION_CHECK_RATE;
 	double delayTime = deterministicRandom()->random01() * expectedCompletionSeconds;
 	co_await delayJittered(delayTime);
-	auto [newTeam, previousTeam] = self()->shardsAffectedByTeamFailure->getTeamsForFirstShard(keys);
-	if (newTeam.size() < self()->usableRegions) {
-		TraceEvent(SevWarn, "ShardUsableRegionMismatch", self()->distributorId)
-		    .suppressFor(5.0)
-		    .detail("NewTeamSize", newTeam.size())
-		    .detail("PreviousTeamSize", previousTeam.size())
-		    .detail("NewServers", describe(newTeam))
-		    .detail("PreviousServers", describe(previousTeam))
-		    .detail("UsableRegion", self()->usableRegions)
-		    .detail("Shard", keys);
-		RelocateShard rs(keys, DataMovementReason::POPULATE_REGION, RelocateReason::OTHER);
-		self()->output.send(rs);
+	checkShardUsableRegions(self(), keys);
+}
+
+// The usable region check of every shard, from one actor: the shards present at start in one pass over the map, then
+// each shard started later, at DD_SHARD_USABLE_REGION_CHECK_RATE shards per second.
+Future<Void> usableRegionSweep(DataDistributionTracker* self) {
+	ASSERT(self->shardEncodeLocationMetadata);
+	ASSERT(SERVER_KNOBS->DD_SHARD_USABLE_REGION_CHECK_RATE > 0);
+	const double interval = 1.0 / SERVER_KNOBS->DD_SHARD_USABLE_REGION_CHECK_RATE;
+	FutureStream<KeyRange> started = self->usableRegionNewShards.getFuture();
+	Key begin = allKeys.begin;
+	while (begin < allKeys.end) {
+		KeyRange keys = self->shards->rangeContaining(begin).range();
+		checkShardUsableRegions(self, keys);
+		begin = keys.end;
+		co_await delay(interval);
+	}
+	while (true) {
+		KeyRange keys = co_await started;
+		co_await delay(interval);
+		// A shard split or merged since is checked under its new range.
+		if (self->shards->rangeContaining(keys.begin).range() == keys) {
+			checkShardUsableRegions(self, keys);
+		}
 	}
 }
 
@@ -1011,7 +1041,11 @@ void restartShardTrackers(DataDistributionTracker* self,
 		    trackShardMetrics(DataDistributionTracker::SafeAccessor(self), ranges[i], shardMetrics, whenDDInit);
 		if (self->shardEncodeLocationMetadata && SERVER_KNOBS->DD_SHARD_USABLE_REGION_CHECK_RATE > 0 &&
 		    self->usableRegions != -1) {
-			data.trackUsableRegion = shardUsableRegions(DataDistributionTracker::SafeAccessor(self), ranges[i]);
+			if (!SERVER_KNOBS->DD_USABLE_REGION_SWEEP) {
+				data.trackUsableRegion = shardUsableRegions(DataDistributionTracker::SafeAccessor(self), ranges[i]);
+			} else if (self->readyToStart.isSet()) {
+				self->usableRegionNewShards.send(ranges[i]);
+			}
 		}
 		self->shards->insert(ranges[i], data);
 	}
@@ -1360,6 +1394,11 @@ struct DataDistributionTrackerImpl {
 				co_return;
 			}
 			initData.clear(); // Release reference count.
+
+			if (SERVER_KNOBS->DD_USABLE_REGION_SWEEP && self->shardEncodeLocationMetadata &&
+			    SERVER_KNOBS->DD_SHARD_USABLE_REGION_CHECK_RATE > 0 && self->usableRegions != -1) {
+				self->actors.add(usableRegionSweep(self));
+			}
 
 			co_await race(
 			    logDDTrackerStats(self),
