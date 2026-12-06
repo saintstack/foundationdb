@@ -181,6 +181,16 @@ struct Placement {
 	double finishSeconds = 1.0;
 	int moves = 0;
 	int epoch = 0; // changes when the distributor is killed: a dead distributor's moves never complete
+
+	// The data move records in the system keyspace: written when a move starts, cleared when it finishes, so a kill
+	// leaves them for the next distributor to resume.
+	struct PersistedMove {
+		UID id;
+		std::vector<UID> dest;
+	};
+	bool persistMoves = false;
+	std::map<int, PersistedMove> persisted; // by shard
+	int resumedMoves = 0; // moves started again under the id of a persisted record
 	std::map<int, int> movesStarted; // per shard, to see which one a drain leaves behind
 
 	int numShards() const { return owners.size(); }
@@ -264,6 +274,15 @@ private:
 		const int shard = p->shardOf(range);
 		p->movesStarted[shard]++;
 		const int epoch = p->epoch;
+		std::vector<UID> destination = params.destinationTeam;
+		std::sort(destination.begin(), destination.end());
+		if (p->persistMoves) {
+			auto it = p->persisted.find(shard);
+			if (it != p->persisted.end() && it->second.id == params.dataMoveId) {
+				p->resumedMoves++;
+			}
+			p->persisted[shard] = { params.dataMoveId, destination };
+		}
 		co_await delay(p->fetchSeconds * (0.5 + deterministicRandom()->random01()));
 		if (p->epoch != epoch) {
 			co_await Future<Void>(Never());
@@ -273,9 +292,8 @@ private:
 		if (p->epoch != epoch) {
 			co_await Future<Void>(Never());
 		}
-		std::vector<UID> dest = params.destinationTeam;
-		std::sort(dest.begin(), dest.end());
-		p->owners[shard] = dest;
+		p->owners[shard] = destination;
+		p->persisted.erase(shard);
 		p->moves++;
 	}
 };
@@ -397,8 +415,14 @@ struct DrainFixture {
 	const bool withTracker;
 
 	// serversPerMachine servers share each machine and zone; a team takes one server from each of three machines.
-	DrainFixture(int numServers, int numShards, bool withTracker = false, int serversPerMachine = 1)
+	DrainFixture(int numServers,
+	             int numShards,
+	             bool withTracker = false,
+	             int serversPerMachine = 1,
+	             bool persistMoves = false)
 	  : withTracker(withTracker) {
+		placement.persistMoves = persistMoves;
+		ddEnabledState.setShardEncodeLocationMetadata(persistMoves);
 		markMemory("start");
 		const int numMachines = (numServers + serversPerMachine - 1) / serversPerMachine;
 		ASSERT(numMachines >= 3);
@@ -435,7 +459,10 @@ struct DrainFixture {
 
 	// A distributor over the current placement, as a new one reads it from the system keyspace at startup. Exclusions
 	// are known before the team collection starts.
-	void startDD(std::vector<UID> const& excluded = {}) {
+	Future<Void> startDD(std::vector<UID> excluded = {}, bool resume = false) {
+		if (getenv("DD_FULL_HARNESS_ADOPT")) {
+			const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE = true;
+		}
 		if (getenv("DD_FULL_HARNESS_HOLD")) {
 			const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_HOLD_BUSYNESS_UNTIL_COMPLETE = true;
 			const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_MAX_FETCHED_UNFINISHED = 30;
@@ -480,16 +507,40 @@ struct DrainFixture {
 			init->primaryTeams.insert(placement.owners[i]);
 			DDShardInfo info(placement.bounds[i]);
 			info.primarySrc = placement.owners[i];
+			auto persistedMove = placement.persisted.find(i);
+			if (persistedMove != placement.persisted.end()) {
+				// What getInitialDataDistribution() reads for a shard in the middle of a shard-encoded move.
+				const Placement::PersistedMove& pm = persistedMove->second;
+				info.hasDest = true;
+				info.primaryDest = pm.dest;
+				info.srcId = anonymousShardId;
+				info.destId = pm.id;
+				init->primaryTeams.insert(pm.dest);
+				DataMoveMetaData meta(pm.id, placement.range(i));
+				meta.setPhase(DataMoveMetaData::Running);
+				meta.src.insert(placement.owners[i].begin(), placement.owners[i].end());
+				meta.dest.insert(pm.dest.begin(), pm.dest.end());
+				auto dataMove = std::make_shared<DataMove>(meta, /*restore=*/true);
+				dataMove->primarySrc = placement.owners[i];
+				dataMove->primaryDest = pm.dest;
+				dataMove->validateShard(info, placement.range(i));
+				init->dataMoveMap.insert(placement.range(i), dataMove);
+			}
 			init->shards.push_back(info);
 		}
 		init->shards.push_back(DDShardInfo(allKeys.end));
 		markMemory("initData");
 
-		for (int i = 0; i < numShards; i++) {
-			shardsAffected->defineShard(placement.range(i));
-			shardsAffected->moveShard(placement.range(i),
-			                          { ShardsAffectedByTeamFailure::Team(placement.owners[i], true) });
-			shardsAffected->finishMove(placement.range(i));
+		if (resume) {
+			// The distributor defines its shards from the init data as it resumes them.
+			co_await resumeRelocationsOverInitialData(init, shardsAffected, relocations, conf, placement.persistMoves);
+		} else {
+			for (int i = 0; i < numShards; i++) {
+				shardsAffected->defineShard(placement.range(i));
+				shardsAffected->moveShard(placement.range(i),
+				                          { ShardsAffectedByTeamFailure::Team(placement.owners[i], true) });
+				shardsAffected->finishMove(placement.range(i));
+			}
 		}
 		markMemory("ShardsAffectedByTeamFailure");
 
@@ -638,9 +689,10 @@ Future<Void> drainWithRestarts(int numServers,
                                int perMachine,
                                bool withTracker,
                                int restarts,
+                               bool persist,
                                bool verbose) {
 	const double wallStart = timer();
-	DrainFixture f(numServers, numShards, withTracker, perMachine);
+	DrainFixture f(numServers, numShards, withTracker, perMachine, persist);
 	co_await delay(30.0);
 
 	std::vector<UID> excluded;
@@ -669,22 +721,23 @@ Future<Void> drainWithRestarts(int numServers,
 			break;
 		}
 		const int movesBefore = f.placement.moves;
+		const size_t persistedAtKill = f.placement.persisted.size();
 		const uint64_t rssBefore = getResidentMemoryUsage();
 		co_await f.stopDD();
 		const uint64_t rssStopped = getResidentMemoryUsage();
 		const double restartAt = now();
 		const double restartWall = timer();
-		f.startDD(excluded);
+		co_await f.startDD(excluded, /*resume=*/persist);
 		while (f.placement.moves == movesBefore && now() - restartAt < 3600.0) {
 			co_await delay(0.5);
 		}
 		const uint64_t rssResumed = getResidentMemoryUsage();
 		if (verbose) {
-			std::cout << "  restart " << r + 1 << " at " << movesBefore << " of " << held << " moves: first move "
-			          << now() - restartAt << " sim s (" << timer() - restartWall
-			          << " s wall) after the new start; resident " << rssBefore / 1000000 << " MB before, "
-			          << rssStopped / 1000000 << " MB after the kill, " << rssResumed / 1000000 << " MB after resuming"
-			          << std::endl;
+			std::cout << "  restart " << r + 1 << " at " << movesBefore << " of " << held << " moves, "
+			          << persistedAtKill << " persisted: first move " << now() - restartAt << " sim s ("
+			          << timer() - restartWall << " s wall) after the new start; resident " << rssBefore / 1000000
+			          << " MB before, " << rssStopped / 1000000 << " MB after the kill, " << rssResumed / 1000000
+			          << " MB after resuming" << std::endl;
 		}
 		ASSERT_GT(f.placement.moves, movesBefore);
 	}
@@ -702,7 +755,8 @@ Future<Void> drainWithRestarts(int numServers,
 		std::cout << numServers << " servers, " << numShards << " shards, " << numExcluded << " excluded, " << restarts
 		          << " restart(s)" << (withTracker ? ", real shard tracker" : "") << ": drained " << held
 		          << " shards in " << now() - drainStart << " simulated s, wall " << timer() - wallStart << " s; "
-		          << f.placement.moves << " moves completed, " << starts - f.placement.moves << " started and abandoned"
+		          << f.placement.moves << " moves completed, " << starts - f.placement.moves
+		          << " started and abandoned, " << f.placement.resumedMoves << " resumed from a persisted record"
 		          << std::endl;
 	}
 	// A shard moves off an excluded server once; a move killed with the distributor is redone, never completed twice.
@@ -950,8 +1004,10 @@ TEST_CASE("/DataDistribution/FullHarness/DrainAtScale") {
 
 // Killing the distributor mid-drain loses nothing and moves no shard twice, with and without the real shard tracker.
 TEST_CASE("/DataDistribution/FullHarness/RestartMidDrain") {
-	co_await drainWithRestarts(12, 60, 1, 1, /*withTracker=*/false, /*restarts=*/2, /*verbose=*/false);
-	co_await drainWithRestarts(12, 60, 1, 1, /*withTracker=*/true, /*restarts=*/2, /*verbose=*/false);
+	for (bool persist : { false, true }) {
+		co_await drainWithRestarts(12, 60, 1, 1, /*withTracker=*/false, /*restarts=*/2, persist, /*verbose=*/false);
+		co_await drainWithRestarts(12, 60, 1, 1, /*withTracker=*/true, /*restarts=*/2, persist, /*verbose=*/false);
+	}
 }
 
 // The same at the sizes of DrainAtScale (same switches), plus DD_FULL_HARNESS_RESTARTS (default 1). Prints the time to
@@ -968,5 +1024,6 @@ TEST_CASE("/DataDistribution/FullHarness/RestartMidDrainAtScale") {
 	                           envInt("DD_FULL_HARNESS_PER_MACHINE", 1),
 	                           envInt("DD_FULL_HARNESS_TRACKER", 0) != 0,
 	                           envInt("DD_FULL_HARNESS_RESTARTS", 1),
+	                           envInt("DD_FULL_HARNESS_PERSIST", 0) != 0,
 	                           /*verbose=*/true);
 }
