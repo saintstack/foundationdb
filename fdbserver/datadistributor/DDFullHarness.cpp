@@ -185,13 +185,18 @@ struct Placement {
 	// The data move records in the system keyspace: written when a move starts, cleared when it finishes, so a kill
 	// leaves them for the next distributor to resume.
 	struct PersistedMove {
-		UID id;
+		int shard;
 		std::vector<UID> dest;
+		DataMoveMetaData::Phase phase = DataMoveMetaData::Running;
 	};
 	bool persistMoves = false;
-	std::map<int, PersistedMove> persisted; // by shard
+	std::map<UID, PersistedMove> records; // the \xff/dataMoves/ entries, by data move id
+	std::map<int, UID> destinationOf; // the data move id keyServers holds as a shard's destination
+	std::set<UID> liveMoves; // moves of the current distributor that are still running
 	int resumedMoves = 0; // moves started again under the id of a persisted record
 	std::map<int, int> movesStarted; // per shard, to see which one a drain leaves behind
+	std::map<int, int> completions; // per shard
+	int cleanedUpMoves = 0; // records removed by a cancellation
 
 	int numShards() const { return owners.size(); }
 	KeyRange range(int shard) const { return KeyRangeRef(bounds[shard], bounds[shard + 1]); }
@@ -230,12 +235,22 @@ public:
 
 	Future<Void> moveKeys(const MoveKeysParams& params) override { return runMove(placement, params); }
 
-	Future<Void> cleanUpDataMove(UID,
+	// A cancelled data move: its record goes and the shard stays where it was.
+	Future<Void> cleanUpDataMove(UID dataMoveId,
 	                             MoveKeysLock,
 	                             FlowLock*,
 	                             KeyRange,
 	                             const DDEnabledState*,
 	                             Optional<PromiseStream<Future<Void>>>) override {
+		auto it = placement->records.find(dataMoveId);
+		if (it != placement->records.end()) {
+			auto dest = placement->destinationOf.find(it->second.shard);
+			if (dest != placement->destinationOf.end() && dest->second == dataMoveId) {
+				placement->destinationOf.erase(dest);
+			}
+			placement->records.erase(it);
+			placement->cleanedUpMoves++;
+		}
 		return Void();
 	}
 
@@ -276,24 +291,47 @@ private:
 		const int epoch = p->epoch;
 		std::vector<UID> destination = params.destinationTeam;
 		std::sort(destination.begin(), destination.end());
+		struct LiveMove {
+			Placement* p;
+			UID id;
+			~LiveMove() { p->liveMoves.erase(id); }
+		} liveMove{ p, params.dataMoveId };
+		p->liveMoves.insert(params.dataMoveId);
 		if (p->persistMoves) {
-			auto it = p->persisted.find(shard);
-			if (it != p->persisted.end() && it->second.id == params.dataMoveId) {
+			auto current = p->destinationOf.find(shard);
+			if (current != p->destinationOf.end() && current->second != params.dataMoveId) {
+				// startMoveShards finds another move's destination on the range.
+				if (!params.cancelConflictingDataMoves) {
+					throw movekeys_conflict();
+				}
+				p->records.erase(current->second);
+				p->cleanedUpMoves++;
+				p->destinationOf.erase(current);
+			}
+			if (p->records.count(params.dataMoveId)) {
 				p->resumedMoves++;
 			}
-			p->persisted[shard] = { params.dataMoveId, destination };
+			p->records[params.dataMoveId] = { shard, destination };
+			p->destinationOf[shard] = params.dataMoveId;
 		}
 		co_await delay(p->fetchSeconds * (0.5 + deterministicRandom()->random01()));
 		if (p->epoch != epoch) {
+			p->liveMoves.erase(params.dataMoveId);
 			co_await Future<Void>(Never());
 		}
 		params.dataMovementComplete.send(Void());
 		co_await delay(p->finishSeconds);
 		if (p->epoch != epoch) {
+			p->liveMoves.erase(params.dataMoveId);
 			co_await Future<Void>(Never());
 		}
 		p->owners[shard] = destination;
-		p->persisted.erase(shard);
+		auto current = p->destinationOf.find(shard);
+		if (current != p->destinationOf.end() && current->second == params.dataMoveId) {
+			p->destinationOf.erase(current);
+		}
+		p->records.erase(params.dataMoveId);
+		p->completions[shard]++;
 		p->moves++;
 	}
 };
@@ -507,28 +545,30 @@ struct DrainFixture {
 			init->primaryTeams.insert(placement.owners[i]);
 			DDShardInfo info(placement.bounds[i]);
 			info.primarySrc = placement.owners[i];
-			auto persistedMove = placement.persisted.find(i);
-			if (persistedMove != placement.persisted.end()) {
+			auto destination = placement.destinationOf.find(i);
+			if (destination != placement.destinationOf.end()) {
 				// What getInitialDataDistribution() reads for a shard in the middle of a shard-encoded move.
-				const Placement::PersistedMove& pm = persistedMove->second;
+				const Placement::PersistedMove& pm = placement.records.at(destination->second);
 				info.hasDest = true;
 				info.primaryDest = pm.dest;
 				info.srcId = anonymousShardId;
-				info.destId = pm.id;
+				info.destId = destination->second;
 				init->primaryTeams.insert(pm.dest);
-				DataMoveMetaData meta(pm.id, placement.range(i));
-				meta.setPhase(DataMoveMetaData::Running);
-				meta.src.insert(placement.owners[i].begin(), placement.owners[i].end());
-				meta.dest.insert(pm.dest.begin(), pm.dest.end());
-				auto dataMove = std::make_shared<DataMove>(meta, /*restore=*/true);
-				dataMove->primarySrc = placement.owners[i];
-				dataMove->primaryDest = pm.dest;
-				dataMove->validateShard(info, placement.range(i));
-				init->dataMoveMap.insert(placement.range(i), dataMove);
 			}
 			init->shards.push_back(info);
 		}
 		init->shards.push_back(DDShardInfo(allKeys.end));
+		for (auto const& [id, pm] : placement.records) {
+			DataMoveMetaData meta(id, placement.range(pm.shard));
+			meta.setPhase(pm.phase);
+			meta.src.insert(placement.owners[pm.shard].begin(), placement.owners[pm.shard].end());
+			meta.dest.insert(pm.dest.begin(), pm.dest.end());
+			auto dataMove = std::make_shared<DataMove>(meta, /*restore=*/true);
+			dataMove->primarySrc = placement.owners[pm.shard];
+			dataMove->primaryDest = pm.dest;
+			dataMove->validateShard(init->shards[pm.shard], placement.range(pm.shard));
+			init->dataMoveMap.insert(placement.range(pm.shard), dataMove);
+		}
 		markMemory("initData");
 
 		if (resume) {
@@ -680,17 +720,30 @@ struct DrainFixture {
 	}
 };
 
+struct RestartScenario {
+	int restarts = 1;
+	// Data move records survive a kill and the next distributor resumes them. Without them the new distributor learns
+	// the remaining work from the exclusions alone: moves in flight at the kill are abandoned and the shards they
+	// covered are found on excluded servers again.
+	bool persist = false;
+	// Share of the records at a kill that the dead distributor had already marked cancelled (Deleting).
+	double cancelledShare = 0;
+	// Exclude, while the distributor is down, a server that a record at the kill is moving a shard to.
+	bool excludeDestinationAfterKill = false;
+	bool verbose = false;
+};
+
 // Drains the excluded servers, killing the distributor and starting a new one over the same placement after each
-// share of the work. The new distributor learns the remaining work from the exclusions alone: moves in flight when it
-// was killed are abandoned and the shards they covered are found on excluded servers again.
+// share of the work.
 Future<Void> drainWithRestarts(int numServers,
                                int numShards,
                                int numExcluded,
                                int perMachine,
                                bool withTracker,
-                               int restarts,
-                               bool persist,
-                               bool verbose) {
+                               RestartScenario scenario) {
+	const int restarts = scenario.restarts;
+	const bool persist = scenario.persist;
+	const bool verbose = scenario.verbose;
 	const double wallStart = timer();
 	DrainFixture f(numServers, numShards, withTracker, perMachine, persist);
 	co_await delay(30.0);
@@ -721,10 +774,30 @@ Future<Void> drainWithRestarts(int numServers,
 			break;
 		}
 		const int movesBefore = f.placement.moves;
-		const size_t persistedAtKill = f.placement.persisted.size();
+		const size_t persistedAtKill = f.placement.records.size();
 		const uint64_t rssBefore = getResidentMemoryUsage();
 		co_await f.stopDD();
 		const uint64_t rssStopped = getResidentMemoryUsage();
+		int markedCancelled = 0;
+		if (persist && scenario.cancelledShare > 0) {
+			for (auto& [id, pm] : f.placement.records) {
+				if (deterministicRandom()->random01() < scenario.cancelledShare) {
+					pm.phase = DataMoveMetaData::Deleting;
+					markedCancelled++;
+				}
+			}
+		}
+		if (persist && scenario.excludeDestinationAfterKill) {
+			for (auto const& [id, pm] : f.placement.records) {
+				auto fresh = std::find_if(pm.dest.begin(), pm.dest.end(), [&](UID id) {
+					return std::find(excluded.begin(), excluded.end(), id) == excluded.end();
+				});
+				if (fresh != pm.dest.end()) {
+					excluded.push_back(*fresh);
+					break;
+				}
+			}
+		}
 		const double restartAt = now();
 		const double restartWall = timer();
 		co_await f.startDD(excluded, /*resume=*/persist);
@@ -734,10 +807,11 @@ Future<Void> drainWithRestarts(int numServers,
 		const uint64_t rssResumed = getResidentMemoryUsage();
 		if (verbose) {
 			std::cout << "  restart " << r + 1 << " at " << movesBefore << " of " << held << " moves, "
-			          << persistedAtKill << " persisted: first move " << now() - restartAt << " sim s ("
-			          << timer() - restartWall << " s wall) after the new start; resident " << rssBefore / 1000000
-			          << " MB before, " << rssStopped / 1000000 << " MB after the kill, " << rssResumed / 1000000
-			          << " MB after resuming" << std::endl;
+			          << persistedAtKill << " persisted (" << markedCancelled << " cancelled, " << excluded.size()
+			          << " servers excluded): first move " << now() - restartAt << " sim s (" << timer() - restartWall
+			          << " s wall) after the new start; resident " << rssBefore / 1000000 << " MB before, "
+			          << rssStopped / 1000000 << " MB after the kill, " << rssResumed / 1000000 << " MB after resuming"
+			          << std::endl;
 		}
 		ASSERT_GT(f.placement.moves, movesBefore);
 	}
@@ -759,9 +833,46 @@ Future<Void> drainWithRestarts(int numServers,
 		          << " started and abandoned, " << f.placement.resumedMoves << " resumed from a persisted record"
 		          << std::endl;
 	}
-	// A shard moves off an excluded server once; a move killed with the distributor is redone, never completed twice.
-	ASSERT_EQ(f.placement.moves, held);
+	int movedTwice = 0;
+	for (auto const& [shard, count] : f.placement.completions) {
+		movedTwice += count > 1;
+	}
+	if (verbose) {
+		std::cout << "  " << f.placement.cleanedUpMoves << " persisted moves cancelled and cleaned up, " << movedTwice
+		          << " shards moved more than once" << std::endl;
+	}
+	if (scenario.excludeDestinationAfterKill) {
+		// The resumed move may land on a server excluded in the meantime; that shard moves again.
+		ASSERT_GE(f.placement.moves, held);
+	} else {
+		// A shard moves off an excluded server once; a move killed with the distributor is redone, never completed
+		// twice.
+		ASSERT_EQ(f.placement.moves, held);
+		ASSERT_EQ(movedTwice, 0);
+	}
 	ASSERT_GE(starts, held);
+	// No data move record is left behind, apart from those of moves still running when the drain is declared done: the
+	// team collection keeps sending relocations for healthy teams.
+	int orphans = 0;
+	for (auto const& [id, pm] : f.placement.records) {
+		if (f.placement.liveMoves.count(id)) {
+			continue;
+		}
+		if (orphans++ < 5 && verbose) {
+			const int shard = pm.shard;
+			auto moveStarts = f.placement.movesStarted.find(shard);
+			auto done = f.placement.completions.find(shard);
+			std::cout << "  record left: shard " << shard << " move " << id.shortString() << " phase " << pm.phase
+			          << " dest " << describe(pm.dest) << " owners " << describe(f.placement.owners[shard])
+			          << " starts " << (moveStarts == f.placement.movesStarted.end() ? 0 : moveStarts->second)
+			          << " completions " << (done == f.placement.completions.end() ? 0 : done->second) << std::endl;
+		}
+	}
+	if (verbose) {
+		std::cout << "  " << f.placement.records.size() << " records, " << f.placement.liveMoves.size()
+		          << " moves running, " << orphans << " records of no running move" << std::endl;
+	}
+	ASSERT_EQ(orphans, 0);
 
 	std::map<ddstate::ConditionType, int> conditions =
 	    ddstate::countByType(ddstate::evaluate(f.snapshot(excluded), /*expectedTeamSize=*/3));
@@ -1005,8 +1116,29 @@ TEST_CASE("/DataDistribution/FullHarness/DrainAtScale") {
 // Killing the distributor mid-drain loses nothing and moves no shard twice, with and without the real shard tracker.
 TEST_CASE("/DataDistribution/FullHarness/RestartMidDrain") {
 	for (bool persist : { false, true }) {
-		co_await drainWithRestarts(12, 60, 1, 1, /*withTracker=*/false, /*restarts=*/2, persist, /*verbose=*/false);
-		co_await drainWithRestarts(12, 60, 1, 1, /*withTracker=*/true, /*restarts=*/2, persist, /*verbose=*/false);
+		for (bool withTracker : { false, true }) {
+			RestartScenario scenario;
+			scenario.restarts = 2;
+			scenario.persist = persist;
+			co_await drainWithRestarts(12, 60, 1, 1, withTracker, scenario);
+		}
+	}
+}
+
+// Records the dead distributor had marked cancelled are cleaned up and their shards moved by the exclusion path; a
+// record whose destination was excluded while the distributor was down is still resumed, and that shard moves again.
+TEST_CASE("/DataDistribution/FullHarness/RestartMidDrainPersistedEdgeCases") {
+	for (bool withTracker : { false, true }) {
+		RestartScenario scenario;
+		scenario.restarts = 2;
+		scenario.persist = true;
+		scenario.cancelledShare = 0.5;
+		co_await drainWithRestarts(12, 60, 1, 1, withTracker, scenario);
+		scenario.cancelledShare = 1.0;
+		co_await drainWithRestarts(12, 60, 1, 1, withTracker, scenario);
+		scenario.cancelledShare = 0;
+		scenario.excludeDestinationAfterKill = true;
+		co_await drainWithRestarts(12, 60, 1, 1, withTracker, scenario);
 	}
 }
 
@@ -1018,12 +1150,16 @@ TEST_CASE("/DataDistribution/FullHarness/RestartMidDrainAtScale") {
 	}
 	const_cast<FlowKnobs*>(FLOW_KNOBS)->MAX_TRACE_LINES = 100000000;
 	auto envInt = [](const char* name, int fallback) { return getenv(name) ? atoi(getenv(name)) : fallback; };
+	RestartScenario scenario;
+	scenario.restarts = envInt("DD_FULL_HARNESS_RESTARTS", 1);
+	scenario.persist = envInt("DD_FULL_HARNESS_PERSIST", 0) != 0;
+	scenario.cancelledShare = envInt("DD_FULL_HARNESS_CANCEL_PERCENT", 0) / 100.0;
+	scenario.excludeDestinationAfterKill = envInt("DD_FULL_HARNESS_EXCLUDE_DEST", 0) != 0;
+	scenario.verbose = true;
 	co_await drainWithRestarts(envInt("DD_FULL_HARNESS_SERVERS", 100),
 	                           envInt("DD_FULL_HARNESS_SHARDS", 1500),
 	                           envInt("DD_FULL_HARNESS_EXCLUDE", 1),
 	                           envInt("DD_FULL_HARNESS_PER_MACHINE", 1),
 	                           envInt("DD_FULL_HARNESS_TRACKER", 0) != 0,
-	                           envInt("DD_FULL_HARNESS_RESTARTS", 1),
-	                           envInt("DD_FULL_HARNESS_PERSIST", 0) != 0,
-	                           /*verbose=*/true);
+	                           scenario);
 }
