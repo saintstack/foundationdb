@@ -180,6 +180,7 @@ struct Placement {
 	double fetchSeconds = 4.0;
 	double finishSeconds = 1.0;
 	int moves = 0;
+	int epoch = 0; // changes when the distributor is killed: a dead distributor's moves never complete
 	std::map<int, int> movesStarted; // per shard, to see which one a drain leaves behind
 
 	int numShards() const { return owners.size(); }
@@ -262,9 +263,16 @@ private:
 		KeyRange range = params.keys.present() ? params.keys.get() : params.ranges.get().front();
 		const int shard = p->shardOf(range);
 		p->movesStarted[shard]++;
+		const int epoch = p->epoch;
 		co_await delay(p->fetchSeconds * (0.5 + deterministicRandom()->random01()));
+		if (p->epoch != epoch) {
+			co_await Future<Void>(Never());
+		}
 		params.dataMovementComplete.send(Void());
 		co_await delay(p->finishSeconds);
+		if (p->epoch != epoch) {
+			co_await Future<Void>(Never());
+		}
 		std::vector<UID> dest = params.destinationTeam;
 		std::sort(dest.begin(), dest.end());
 		p->owners[shard] = dest;
@@ -360,19 +368,20 @@ void markMemory(const char* stage) {
 struct DrainFixture {
 	Placement placement;
 	std::vector<StorageServerInterface> servers;
-	std::vector<Future<Void>> actors;
-	Reference<AsyncVar<bool>> zeroHealthyTeams = makeReference<AsyncVar<bool>>(true);
+	std::vector<Future<Void>> actors; // the fake cluster, which outlives a restart of the distributor
+	std::vector<Future<Void>> ddActors; // belong to the current distributor
+	Reference<AsyncVar<bool>> zeroHealthyTeams;
 	PromiseStream<RelocateShard> relocations;
-	FutureStream<RelocateShard> relocationsIn = relocations.getFuture();
-	Reference<ShardsAffectedByTeamFailure> shardsAffected = makeReference<ShardsAffectedByTeamFailure>();
+	FutureStream<RelocateShard> relocationsIn;
+	Reference<ShardsAffectedByTeamFailure> shardsAffected;
 	MoveKeysLock lock;
 	Reference<HarnessTeamCollection> tc;
 	Reference<IDDRelocationQueue> queue;
 	Reference<AsyncVar<ServerDBInfo>> dbInfo = makeReference<AsyncVar<ServerDBInfo>>();
 	TeamCollectionInterface tci;
 	DDEnabledState ddEnabledState;
-	Reference<AsyncVar<bool>> processingUnhealthy = makeReference<AsyncVar<bool>>(false);
-	Reference<AsyncVar<bool>> processingWiggle = makeReference<AsyncVar<bool>>(false);
+	Reference<AsyncVar<bool>> processingUnhealthy;
+	Reference<AsyncVar<bool>> processingWiggle;
 	PromiseStream<GetMetricsRequest> shardMetrics;
 	PromiseStream<GetTopKMetricsRequest> topKMetrics;
 	PromiseStream<Promise<int64_t>> averageShardBytes;
@@ -385,30 +394,19 @@ struct DrainFixture {
 	bool trackerCancelled = false;
 	Reference<IDDShardTracker> tracker;
 	Future<Void> tcRunning, queueRunning, trackerRunning;
+	const bool withTracker;
 
 	// serversPerMachine servers share each machine and zone; a team takes one server from each of three machines.
-	DrainFixture(int numServers, int numShards, bool withTracker = false, int serversPerMachine = 1) {
-		const UID ddId(2, 2);
-		Database database = DatabaseContext::create(
-		    makeReference<AsyncVar<ClientDBInfo>>(), Never(), LocalityData(), EnableLocalityLoadBalance::False);
-		auto txn = makeReference<PlacementTxn>(database, &placement);
-
-		DatabaseConfiguration conf;
-		conf.storageTeamSize = 3;
-		conf.storagePolicy = makeReference<PolicyAcross>(3, "zoneid", makeReference<PolicyOne>());
-		conf.usableRegions = 1;
-
+	DrainFixture(int numServers, int numShards, bool withTracker = false, int serversPerMachine = 1)
+	  : withTracker(withTracker) {
 		markMemory("start");
-		Reference<InitialDataDistribution> init = makeReference<InitialDataDistribution>();
-		init->mode = 1;
 		const int numMachines = (numServers + serversPerMachine - 1) / serversPerMachine;
 		ASSERT(numMachines >= 3);
 		for (int i = 0; i < numServers; i++) {
 			servers.push_back(makeFakeServer(i + 1, i / serversPerMachine, i % serversPerMachine));
 			actors.push_back(serveFakeServer(servers.back()));
-			init->allServers.push_back(
-			    { servers.back(), ProcessClass(ProcessClass::StorageClass, ProcessClass::CommandLineSource) });
 		}
+		actors.push_back(keepAvailable(servers));
 
 		markMemory("fake servers");
 
@@ -432,6 +430,51 @@ struct DrainFixture {
 		}
 		markMemory("fake keyspace (bounds, owners)");
 
+		startDD();
+	}
+
+	// A distributor over the current placement, as a new one reads it from the system keyspace at startup. Exclusions
+	// are known before the team collection starts.
+	void startDD(std::vector<UID> const& excluded = {}) {
+		if (getenv("DD_FULL_HARNESS_HOLD")) {
+			const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_HOLD_BUSYNESS_UNTIL_COMPLETE = true;
+			const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_MAX_FETCHED_UNFINISHED = 30;
+		}
+		const UID ddId(2, 2);
+		const int numShards = placement.numShards();
+		Database database = DatabaseContext::create(
+		    makeReference<AsyncVar<ClientDBInfo>>(), Never(), LocalityData(), EnableLocalityLoadBalance::False);
+		auto txn = makeReference<PlacementTxn>(database, &placement);
+
+		DatabaseConfiguration conf;
+		conf.storageTeamSize = 3;
+		conf.storagePolicy = makeReference<PolicyAcross>(3, "zoneid", makeReference<PolicyOne>());
+		conf.usableRegions = 1;
+
+		zeroHealthyTeams = makeReference<AsyncVar<bool>>(true);
+		relocations = PromiseStream<RelocateShard>();
+		relocationsIn = relocations.getFuture();
+		shardsAffected = makeReference<ShardsAffectedByTeamFailure>();
+		lock = MoveKeysLock();
+		processingUnhealthy = makeReference<AsyncVar<bool>>(false);
+		processingWiggle = makeReference<AsyncVar<bool>>(false);
+		shardMetrics = PromiseStream<GetMetricsRequest>();
+		topKMetrics = PromiseStream<GetTopKMetricsRequest>();
+		averageShardBytes = PromiseStream<Promise<int64_t>>();
+		unhealthyCount = PromiseStream<Promise<int>>();
+		shardMetricsList = PromiseStream<GetMetricsListRequest>();
+		triggerStorageQueueRebalance = PromiseStream<RebalanceStorageQueueRequest>();
+		triggerShardBulkLoading = PromiseStream<BulkLoadShardRequest>();
+		trackerReady = Promise<Void>();
+		trackedShards = KeyRangeMap<ShardTrackedData>();
+		trackerCancelled = false;
+
+		Reference<InitialDataDistribution> init = makeReference<InitialDataDistribution>();
+		init->mode = 1;
+		for (auto const& ssi : servers) {
+			init->allServers.push_back(
+			    { ssi, ProcessClass(ProcessClass::StorageClass, ProcessClass::CommandLineSource) });
+		}
 		init->shards.reserve(numShards + 1);
 		for (int i = 0; i < numShards; i++) {
 			init->primaryTeams.insert(placement.owners[i]);
@@ -472,6 +515,13 @@ struct DrainFixture {
 		                                makeReference<BulkLoadTaskCollection>(ddId) });
 		tc->setPeers({ tc.getPtr() });
 		tci.getTeam = PromiseStream<GetTeamRequest>();
+		for (UID id : excluded) {
+			for (auto const& ssi : servers) {
+				if (ssi.id() == id) {
+					tc->setExcluded(AddressExclusion(ssi.address().ip, ssi.address().port));
+				}
+			}
+		}
 
 		std::vector<TeamCollectionInterface> teamCollections(1);
 		teamCollections[0] = tci;
@@ -491,10 +541,9 @@ struct DrainFixture {
 		                                                 relocationsIn,
 		                                                 shardMetrics,
 		                                                 topKMetrics });
-		actors.push_back(keepAvailable(servers));
 		if (!withTracker) {
-			actors.push_back(serveFixedShardMetrics(shardMetrics.getFuture()));
-			actors.push_back(serveFixedAverageShardBytes(averageShardBytes.getFuture()));
+			ddActors.push_back(serveFixedShardMetrics(shardMetrics.getFuture()));
+			ddActors.push_back(serveFixedAverageShardBytes(averageShardBytes.getFuture()));
 		}
 		queueRunning = queue->run(processingUnhealthy, processingWiggle, unhealthyCount.getFuture(), &ddEnabledState);
 
@@ -531,6 +580,27 @@ struct DrainFixture {
 		tcRunning = tc->run(init, tci, recruitStorage, ddEnabledState);
 	}
 
+	// Kills the distributor: every one of its actors is cancelled and its structures are dropped. Moves in flight are
+	// abandoned where they are; the placement keeps whatever had been applied.
+	Future<Void> stopDD() {
+		placement.epoch++;
+		trackerCancelled = true;
+		queueRunning.cancel();
+		trackerRunning.cancel();
+		tcRunning.cancel();
+		ddActors.clear();
+		co_await delay(2.0);
+		tracker = Reference<IDDShardTracker>();
+		queue = Reference<IDDRelocationQueue>();
+		tc = Reference<HarnessTeamCollection>();
+		trackedShards = KeyRangeMap<ShardTrackedData>();
+		shardsAffected = Reference<ShardsAffectedByTeamFailure>();
+		tcRunning = Future<Void>();
+		queueRunning = Future<Void>();
+		trackerRunning = Future<Void>();
+		placement.epoch++;
+	}
+
 	// The placement as the state view sees the system keyspace, so the same conditions that check a real cluster check
 	// the model.
 	ddstate::Snapshot snapshot(std::vector<UID> const& excluded) const {
@@ -558,6 +628,101 @@ struct DrainFixture {
 		return delay(2.0);
 	}
 };
+
+// Drains the excluded servers, killing the distributor and starting a new one over the same placement after each
+// share of the work. The new distributor learns the remaining work from the exclusions alone: moves in flight when it
+// was killed are abandoned and the shards they covered are found on excluded servers again.
+Future<Void> drainWithRestarts(int numServers,
+                               int numShards,
+                               int numExcluded,
+                               int perMachine,
+                               bool withTracker,
+                               int restarts,
+                               bool verbose) {
+	const double wallStart = timer();
+	DrainFixture f(numServers, numShards, withTracker, perMachine);
+	co_await delay(30.0);
+
+	std::vector<UID> excluded;
+	int held = 0;
+	for (int k = 0; k < numExcluded; k++) {
+		const StorageServerInterface& ssi = f.servers[(static_cast<int64_t>(k) * numServers) / numExcluded];
+		excluded.push_back(ssi.id());
+		held += f.placement.shardsOn(ssi.id());
+		f.tc->setExcluded(AddressExclusion(ssi.address().ip, ssi.address().port));
+	}
+	auto stillOnExcluded = [&]() {
+		int n = 0;
+		for (UID id : excluded) {
+			n += f.placement.shardsOn(id);
+		}
+		return n;
+	};
+
+	const double drainStart = now();
+	for (int r = 0; r <= restarts; r++) {
+		const int target = r < restarts ? held * (r + 1) / (restarts + 1) : held;
+		while (f.placement.moves < target && now() - drainStart < 20000.0) {
+			co_await delay(1.0);
+		}
+		if (r == restarts || stillOnExcluded() == 0) {
+			break;
+		}
+		const int movesBefore = f.placement.moves;
+		const uint64_t rssBefore = getResidentMemoryUsage();
+		co_await f.stopDD();
+		const uint64_t rssStopped = getResidentMemoryUsage();
+		const double restartAt = now();
+		const double restartWall = timer();
+		f.startDD(excluded);
+		while (f.placement.moves == movesBefore && now() - restartAt < 3600.0) {
+			co_await delay(0.5);
+		}
+		const uint64_t rssResumed = getResidentMemoryUsage();
+		if (verbose) {
+			std::cout << "  restart " << r + 1 << " at " << movesBefore << " of " << held << " moves: first move "
+			          << now() - restartAt << " sim s (" << timer() - restartWall
+			          << " s wall) after the new start; resident " << rssBefore / 1000000 << " MB before, "
+			          << rssStopped / 1000000 << " MB after the kill, " << rssResumed / 1000000 << " MB after resuming"
+			          << std::endl;
+		}
+		ASSERT_GT(f.placement.moves, movesBefore);
+	}
+	while (stillOnExcluded() > 0 && now() - drainStart < 20000.0) {
+		co_await delay(1.0);
+	}
+	ASSERT_EQ(stillOnExcluded(), 0);
+	co_await delay(60.0);
+
+	int starts = 0;
+	for (auto const& [shard, count] : f.placement.movesStarted) {
+		starts += count;
+	}
+	if (verbose) {
+		std::cout << numServers << " servers, " << numShards << " shards, " << numExcluded << " excluded, " << restarts
+		          << " restart(s)" << (withTracker ? ", real shard tracker" : "") << ": drained " << held
+		          << " shards in " << now() - drainStart << " simulated s, wall " << timer() - wallStart << " s; "
+		          << f.placement.moves << " moves completed, " << starts - f.placement.moves << " started and abandoned"
+		          << std::endl;
+	}
+	// A shard moves off an excluded server once; a move killed with the distributor is redone, never completed twice.
+	ASSERT_EQ(f.placement.moves, held);
+	ASSERT_GE(starts, held);
+
+	std::map<ddstate::ConditionType, int> conditions =
+	    ddstate::countByType(ddstate::evaluate(f.snapshot(excluded), /*expectedTeamSize=*/3));
+	for (ddstate::ConditionType bad : { ddstate::ConditionType::NoSource,
+	                                    ddstate::ConditionType::UnknownServer,
+	                                    ddstate::ConditionType::UnderReplicated,
+	                                    ddstate::ConditionType::OnExcludedServer,
+	                                    ddstate::ConditionType::ExcludedDestination }) {
+		ASSERT_EQ(conditions.count(bad), 0);
+	}
+	for (const auto& team : f.placement.owners) {
+		ASSERT(std::set<UID>(team.begin(), team.end()).size() == 3);
+	}
+	co_await f.shutdown();
+}
 
 } // namespace
 
@@ -781,4 +946,27 @@ TEST_CASE("/DataDistribution/FullHarness/DrainAtScale") {
 		ASSERT(std::set<UID>(team.begin(), team.end()).size() == 3);
 	}
 	co_await f.shutdown();
+}
+
+// Killing the distributor mid-drain loses nothing and moves no shard twice, with and without the real shard tracker.
+TEST_CASE("/DataDistribution/FullHarness/RestartMidDrain") {
+	co_await drainWithRestarts(12, 60, 1, 1, /*withTracker=*/false, /*restarts=*/2, /*verbose=*/false);
+	co_await drainWithRestarts(12, 60, 1, 1, /*withTracker=*/true, /*restarts=*/2, /*verbose=*/false);
+}
+
+// The same at the sizes of DrainAtScale (same switches), plus DD_FULL_HARNESS_RESTARTS (default 1). Prints the time to
+// the first completed move after each restart and the resident memory around it.
+TEST_CASE("/DataDistribution/FullHarness/RestartMidDrainAtScale") {
+	if (!getenv("DD_FULL_HARNESS_SCALE")) {
+		co_return;
+	}
+	const_cast<FlowKnobs*>(FLOW_KNOBS)->MAX_TRACE_LINES = 100000000;
+	auto envInt = [](const char* name, int fallback) { return getenv(name) ? atoi(getenv(name)) : fallback; };
+	co_await drainWithRestarts(envInt("DD_FULL_HARNESS_SERVERS", 100),
+	                           envInt("DD_FULL_HARNESS_SHARDS", 1500),
+	                           envInt("DD_FULL_HARNESS_EXCLUDE", 1),
+	                           envInt("DD_FULL_HARNESS_PER_MACHINE", 1),
+	                           envInt("DD_FULL_HARNESS_TRACKER", 0) != 0,
+	                           envInt("DD_FULL_HARNESS_RESTARTS", 1),
+	                           /*verbose=*/true);
 }
