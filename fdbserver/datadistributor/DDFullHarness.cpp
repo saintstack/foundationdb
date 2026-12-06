@@ -419,6 +419,24 @@ void markMemory(const char* stage) {
 	}
 }
 
+// One line per stage: resident growth since the previous stage, and the growth in small fast-allocator objects and in
+// allocations above 256 B.
+void printStageDeltas(std::vector<MemoryStage> const& stages) {
+	for (size_t i = 1; i < stages.size(); i++) {
+		double fast = 0;
+		for (size_t c = 0; c < stages[i].fastAllocatorInUse.size(); c++) {
+			fast += static_cast<double>(stages[i].fastAllocatorInUse[c].second -
+			                            stages[i - 1].fastAllocatorInUse[c].second);
+		}
+		std::cout << "    " << stages[i].name << ": resident " << stages[i].resident / 1000000 << " MB ("
+		          << (static_cast<double>(stages[i].resident) - static_cast<double>(stages[i - 1].resident)) / 1e6
+		          << " MB), small objects " << fast / 1e6 << " MB, allocations over 256 B "
+		          << static_cast<double>(stages[i].liveLargeObjects - stages[i - 1].liveLargeObjects) << " objects "
+		          << static_cast<double>(stages[i].liveLargeBytes - stages[i - 1].liveLargeBytes) / 1e6 << " MB"
+		          << std::endl;
+	}
+}
+
 // The real team collection and the real relocation queue over fake servers: every server has its own zone, shards are
 // held by consecutive-server teams, and exclusion is injected through the team collection.
 struct DrainFixture {
@@ -460,7 +478,7 @@ struct DrainFixture {
 	             bool persistMoves = false)
 	  : withTracker(withTracker) {
 		placement.persistMoves = persistMoves;
-		ddEnabledState.setShardEncodeLocationMetadata(persistMoves);
+		ddEnabledState.setShardEncodeLocationMetadata(persistMoves || getenv("DD_FULL_HARNESS_SHARD_ENCODE"));
 		markMemory("start");
 		const int numMachines = (numServers + serversPerMachine - 1) / serversPerMachine;
 		ASSERT(numMachines >= 3);
@@ -669,6 +687,7 @@ struct DrainFixture {
 			                              triggerShardBulkLoading.getFuture());
 		}
 		tcRunning = tc->run(init, tci, recruitStorage, ddEnabledState);
+		markMemory("distributor launched");
 	}
 
 	// Kills the distributor: every one of its actors is cancelled and its structures are dropped. Moves in flight are
@@ -776,7 +795,15 @@ Future<Void> drainWithRestarts(int numServers,
 		const int movesBefore = f.placement.moves;
 		const size_t persistedAtKill = f.placement.records.size();
 		const uint64_t rssBefore = getResidentMemoryUsage();
+		std::vector<MemoryStage> restartStages;
+		const bool traceMemory = verbose && getenv("DD_FULL_HARNESS_MEMORY");
+		if (traceMemory) {
+			restartStages.push_back(takeMemoryStage("before the kill"));
+		}
 		co_await f.stopDD();
+		if (traceMemory) {
+			restartStages.push_back(takeMemoryStage("after the kill"));
+		}
 		const uint64_t rssStopped = getResidentMemoryUsage();
 		int markedCancelled = 0;
 		if (persist && scenario.cancelledShare > 0) {
@@ -800,9 +827,16 @@ Future<Void> drainWithRestarts(int numServers,
 		}
 		const double restartAt = now();
 		const double restartWall = timer();
+		if (traceMemory) {
+			memoryStages = &restartStages;
+		}
 		co_await f.startDD(excluded, /*resume=*/persist);
+		memoryStages = nullptr;
 		while (f.placement.moves == movesBefore && now() - restartAt < 3600.0) {
 			co_await delay(0.5);
+		}
+		if (traceMemory) {
+			restartStages.push_back(takeMemoryStage("first move done"));
 		}
 		const uint64_t rssResumed = getResidentMemoryUsage();
 		if (verbose) {
@@ -812,6 +846,9 @@ Future<Void> drainWithRestarts(int numServers,
 			          << " s wall) after the new start; resident " << rssBefore / 1000000 << " MB before, "
 			          << rssStopped / 1000000 << " MB after the kill, " << rssResumed / 1000000 << " MB after resuming"
 			          << std::endl;
+			if (traceMemory) {
+				printStageDeltas(restartStages);
+			}
 		}
 		ASSERT_GT(f.placement.moves, movesBefore);
 	}
