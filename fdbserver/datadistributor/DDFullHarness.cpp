@@ -663,6 +663,9 @@ struct DrainFixture {
 			if (getenv("DD_FULL_HARNESS_LAZY")) {
 				const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_LAZY_SHARD_TRACKER = true;
 			}
+			if (getenv("DD_FULL_HARNESS_USABLE_SWEEP")) {
+				const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_USABLE_REGION_SWEEP = true;
+			}
 			// The real shard tracker serves the queue's and the team collection's metrics requests itself. It
 			// signals readiness through trackerReady once it has sized the initial shards.
 			tracker = makeDDShardTracker(DataDistributionTrackerInitParams{
@@ -1177,6 +1180,105 @@ TEST_CASE("/DataDistribution/FullHarness/RestartMidDrainPersistedEdgeCases") {
 		scenario.excludeDestinationAfterKill = true;
 		co_await drainWithRestarts(12, 60, 1, 1, withTracker, scenario);
 	}
+}
+
+// The shard tracker alone, with two usable regions and shards that have a team in one: each shard is asked for exactly
+// one populate-region relocation, from a per-shard actor or from the sweep.
+Future<std::set<Key>> populateRegionRequests(int numShards, bool sweep) {
+	auto* knobs = const_cast<ServerKnobs*>(SERVER_KNOBS);
+	const bool savedSweep = knobs->DD_USABLE_REGION_SWEEP;
+	knobs->DD_USABLE_REGION_SWEEP = sweep;
+
+	Placement placement;
+	placement.shardBytes = untouchedShardBytes(numShards);
+	placement.bounds.push_back(allKeys.begin);
+	for (int i = 1; i < numShards; i++) {
+		placement.bounds.push_back(Key(format("k%08d", i)));
+	}
+	placement.bounds.push_back(allKeys.end);
+	const std::vector<UID> team = { UID(1, 0), UID(2, 0), UID(3, 0) };
+	for (int i = 0; i < numShards; i++) {
+		placement.owners.push_back(team);
+	}
+
+	const UID ddId(3, 3);
+	Database database = DatabaseContext::create(
+	    makeReference<AsyncVar<ClientDBInfo>>(), Never(), LocalityData(), EnableLocalityLoadBalance::False);
+	auto txn = makeReference<PlacementTxn>(database, &placement);
+	Reference<InitialDataDistribution> init = makeReference<InitialDataDistribution>();
+	init->mode = 1;
+	auto shardsAffected = makeReference<ShardsAffectedByTeamFailure>();
+	for (int i = 0; i < numShards; i++) {
+		DDShardInfo info(placement.bounds[i]);
+		info.primarySrc = team;
+		init->shards.push_back(info);
+		shardsAffected->defineShard(placement.range(i));
+		shardsAffected->moveShard(placement.range(i), { ShardsAffectedByTeamFailure::Team(team, true) });
+		shardsAffected->finishMove(placement.range(i));
+	}
+	init->shards.push_back(DDShardInfo(allKeys.end));
+	init->primaryTeams.insert(team);
+
+	PromiseStream<RelocateShard> relocations;
+	FutureStream<RelocateShard> relocationsIn = relocations.getFuture();
+	PromiseStream<GetMetricsRequest> shardMetrics;
+	PromiseStream<GetTopKMetricsRequest> topKMetrics;
+	PromiseStream<Promise<int64_t>> averageShardBytes;
+	PromiseStream<GetMetricsListRequest> shardMetricsList;
+	PromiseStream<RebalanceStorageQueueRequest> triggerStorageQueueRebalance;
+	PromiseStream<BulkLoadShardRequest> triggerShardBulkLoading;
+	Promise<Void> trackerReady;
+	KeyRangeMap<ShardTrackedData> trackedShards;
+	bool trackerCancelled = false;
+	auto zeroHealthyTeams = makeReference<AsyncVar<bool>>(false);
+	Reference<IDDShardTracker> tracker = makeDDShardTracker(
+	    DataDistributionTrackerInitParams{ .db = txn,
+	                                       .distributorId = ddId,
+	                                       .readyToStart = trackerReady,
+	                                       .output = relocations,
+	                                       .shardsAffectedByTeamFailure = shardsAffected,
+	                                       .physicalShardCollection = makeReference<PhysicalShardCollection>(txn),
+	                                       .bulkLoadTaskCollection = makeReference<BulkLoadTaskCollection>(ddId),
+	                                       .anyZeroHealthyTeams = zeroHealthyTeams,
+	                                       .shards = &trackedShards,
+	                                       .trackerCancelled = &trackerCancelled,
+	                                       .usableRegions = 2,
+	                                       .shardEncodeLocationMetadata = true });
+	Future<Void> running = tracker->run(init,
+	                                    shardMetrics.getFuture(),
+	                                    topKMetrics.getFuture(),
+	                                    shardMetricsList.getFuture(),
+	                                    averageShardBytes.getFuture(),
+	                                    triggerStorageQueueRebalance.getFuture(),
+	                                    triggerShardBulkLoading.getFuture());
+
+	std::set<Key> asked;
+	int requests = 0;
+	// Every shard is checked within shards / rate seconds, plus a margin.
+	const double deadline = now() + numShards / SERVER_KNOBS->DD_SHARD_USABLE_REGION_CHECK_RATE + 60.0;
+	while (now() < deadline) {
+		while (relocationsIn.isReady()) {
+			RelocateShard rs = relocationsIn.pop();
+			if (rs.moveReason == DataMovementReason::POPULATE_REGION) {
+				asked.insert(rs.keys.begin);
+				requests++;
+			}
+		}
+		co_await delay(1.0);
+	}
+	running.cancel();
+	co_await delay(2.0);
+	knobs->DD_USABLE_REGION_SWEEP = savedSweep;
+	ASSERT_EQ(requests, static_cast<int>(asked.size()));
+	co_return asked;
+}
+
+TEST_CASE("/DataDistribution/FullHarness/UsableRegionSweep") {
+	const int numShards = 150;
+	std::set<Key> perShard = co_await populateRegionRequests(numShards, /*sweep=*/false);
+	std::set<Key> swept = co_await populateRegionRequests(numShards, /*sweep=*/true);
+	ASSERT_EQ(static_cast<int>(perShard.size()), numShards);
+	ASSERT(swept == perShard);
 }
 
 // The same at the sizes of DrainAtScale (same switches), plus DD_FULL_HARNESS_RESTARTS (default 1). Prints the time to
