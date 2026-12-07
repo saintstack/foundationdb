@@ -489,6 +489,9 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( DD_PRIORITY_ORDERED_FINISH_LOCK,                     false );
 	init( DD_SIMPLE_QUEUE_URGENT_FINISH_SLOTS,                     0 );
 	init( DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING,               false );
+	init( DD_TRACK_METRICS_TABLE,                               false ); if( randomize && buggify() ) DD_TRACK_METRICS_TABLE = true;
+	init( DD_TRACKER_SWEEP_BATCH,                               1000 ); if( randomize && buggify() ) DD_TRACKER_SWEEP_BATCH = 7;
+	init( DD_TRACKER_SWEEP_INTERVAL,                             1.0 ); if( randomize && buggify() ) DD_TRACKER_SWEEP_INTERVAL = 0.1;
 	init( DD_USABLE_REGION_SWEEP,                               false ); if( randomize && buggify() ) DD_USABLE_REGION_SWEEP = true;
 	init( DD_LAZY_SHARD_TRACKER,                                false ); if( randomize && buggify() ) DD_LAZY_SHARD_TRACKER = true;
 	init( DD_RELEASE_INIT_DATA,                                 false ); if( randomize && buggify() ) DD_RELEASE_INIT_DATA = true;
