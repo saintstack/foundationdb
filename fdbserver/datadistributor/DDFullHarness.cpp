@@ -320,6 +320,18 @@ public:
 		}
 		return Never();
 	}
+	Future<std::vector<Optional<StorageMetrics>>> getStorageMetricsBatch(std::vector<KeyRange> const& ranges,
+	                                                                     int) const override {
+		std::vector<Optional<StorageMetrics>> results;
+		results.reserve(ranges.size());
+		for (auto const& range : ranges) {
+			StorageMetrics m;
+			auto [first, last] = placement->shardsIn(range);
+			m.bytes = placement->bytesIn(first, last);
+			results.push_back(m);
+		}
+		return results;
+	}
 	Future<Standalone<VectorRef<KeyRef>>> splitStorageMetrics(KeyRange const&,
 	                                                          StorageMetrics const&,
 	                                                          StorageMetrics const&,
@@ -780,12 +792,16 @@ struct DrainFixture {
 		    IAsyncListener<RequestStream<RecruitStorageRequest>>::create(
 		        dbInfo, [](auto const& info) { return info.clusterInterface.recruitStorage; });
 		if (withTracker) {
-			if (getenv("DD_FULL_HARNESS_LAZY")) {
-				const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_LAZY_SHARD_TRACKER = true;
-			}
-			if (getenv("DD_FULL_HARNESS_USABLE_SWEEP")) {
-				const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_USABLE_REGION_SWEEP = true;
-			}
+			// The simulator randomises these knobs; the fixture sets them from the environment so a run never depends
+			// on the seed's draw.
+			auto* knobs = const_cast<ServerKnobs*>(SERVER_KNOBS);
+			knobs->DD_LAZY_SHARD_TRACKER = getenv("DD_FULL_HARNESS_LAZY") != nullptr;
+			knobs->DD_USABLE_REGION_SWEEP = getenv("DD_FULL_HARNESS_USABLE_SWEEP") != nullptr;
+			knobs->DD_TRACK_METRICS_TABLE = getenv("DD_FULL_HARNESS_TABLE") != nullptr;
+			knobs->DD_TRACKER_SWEEP_BATCH =
+			    getenv("DD_FULL_HARNESS_SWEEP_BATCH") ? atoi(getenv("DD_FULL_HARNESS_SWEEP_BATCH")) : 1000;
+			knobs->DD_TRACKER_SWEEP_INTERVAL =
+			    getenv("DD_FULL_HARNESS_SWEEP_INTERVAL") ? atof(getenv("DD_FULL_HARNESS_SWEEP_INTERVAL")) : 1.0;
 			// The real shard tracker serves the queue's and the team collection's metrics requests itself. It
 			// signals readiness through trackerReady once it has sized the initial shards.
 			tracker = makeDDShardTracker(DataDistributionTrackerInitParams{
@@ -1435,6 +1451,24 @@ TEST_CASE("/DataDistribution/FullHarness/RestartMidDrainWithMerges") {
 		scenario.verbose = getenv("DD_FULL_HARNESS_VERBOSE") != nullptr;
 		co_await drainWithRestarts(12, 300, 1, 1, /*withTracker=*/true, scenario);
 	}
+}
+
+// The same with shard sizes tracked from the sweep: the tracker still merges the tiny shards, from sizes it reads
+// periodically, and the restarts and persisted multi-shard moves behave the same.
+TEST_CASE("/DataDistribution/FullHarness/RestartMidDrainWithMergesFromSweep") {
+	setenv("DD_FULL_HARNESS_TABLE", "1", 1);
+	setenv("DD_FULL_HARNESS_SWEEP_INTERVAL", "0.5", 1);
+	for (bool persist : { false, true }) {
+		RestartScenario scenario;
+		scenario.restarts = 2;
+		scenario.persist = persist;
+		scenario.keyServersDestination = !persist;
+		scenario.smallPeriod = 10;
+		scenario.smallRun = 4;
+		co_await drainWithRestarts(12, 300, 1, 1, /*withTracker=*/true, scenario);
+	}
+	unsetenv("DD_FULL_HARNESS_TABLE");
+	unsetenv("DD_FULL_HARNESS_SWEEP_INTERVAL");
 }
 
 // Records the dead distributor had marked cancelled are cleaned up and their shards moved by the exclusion path; a

@@ -1005,13 +1005,113 @@ Future<Void> lazyShardTracker(DataDistributionTracker::SafeAccessor self,
 	co_await shardTracker(self, keys, shardSize);
 }
 
+// Shard sizes come from metricsSweep() and the evaluator is started only for a shard that needs one. Physical shard
+// accounting reads each size change, which the sweep does not do.
+bool usesMetricsTable() {
+	return SERVER_KNOBS->DD_TRACK_METRICS_TABLE &&
+	       !(SERVER_KNOBS->SHARD_ENCODE_LOCATION_METADATA && SERVER_KNOBS->ENABLE_DD_PHYSICAL_SHARD);
+}
+
+// Starts the split/merge evaluator of the shard `keys` if it has none and its size could now need one.
+void startEvaluatorIfNeeded(DataDistributionTracker* self, KeyRangeRef keys) {
+	auto it = self->shards->rangeContaining(keys.begin);
+	if (it.range() != keys) {
+		return;
+	}
+	ShardTrackedData& data = it.value();
+	if (!data.stats.isValid() || data.trackShard.isValid() || !shardNeedsEvaluator(self, keys, data.stats)) {
+		return;
+	}
+	data.trackShard = shardTracker(DataDistributionTracker::SafeAccessor(self), KeyRange(keys), data.stats);
+}
+
+// What trackShardMetrics() does with a reply, for a size read by the sweep: nothing while the size is inside the bounds
+// the storage server would have been given, otherwise the same update.
+void applySweptMetrics(DataDistributionTracker* self, KeyRangeRef keys, StorageMetrics const& metrics) {
+	auto it = self->shards->rangeContaining(keys.begin);
+	if (it.range() != keys || !it.value().stats.isValid()) {
+		return;
+	}
+	Reference<AsyncVar<Optional<ShardMetrics>>> stats = it.value().stats;
+	const Optional<ShardMetrics> old = stats->get();
+	const BandwidthStatus oldStatus = old.present() ? getBandwidthStatus(old.get().metrics) : BandwidthStatusNormal;
+	if (old.present()) {
+		ShardSizeBounds bounds = calculateShardSizeBounds(keys, stats, oldStatus).first;
+		if (bounds.min.allLessOrEqual(metrics) && metrics.allLessOrEqual(bounds.max)) {
+			startEvaluatorIfNeeded(self, keys);
+			return;
+		}
+	}
+	double lastLowBandwidthStartTime = old.present() ? old.get().lastLowBandwidthStartTime : now();
+	const int shardCount = old.present() ? old.get().shardCount : 1;
+	const BandwidthStatus newStatus = getBandwidthStatus(metrics);
+	if (newStatus == BandwidthStatusLow && oldStatus != BandwidthStatusLow) {
+		lastLowBandwidthStartTime = now();
+	}
+	if (old.present()) {
+		self->dbSizeEstimate->set(self->dbSizeEstimate->get() + metrics.bytes - old.get().metrics.bytes);
+		if (keys.begin >= systemKeys.begin) {
+			self->systemSizeEstimate += metrics.bytes - old.get().metrics.bytes;
+		}
+	}
+	stats->set(ShardMetrics(metrics, lastLowBandwidthStartTime, shardCount));
+	if (calculateShardSizeBounds(keys, stats, newStatus).second) {
+		self->readHotShard.send(keys);
+	}
+	startEvaluatorIfNeeded(self, keys);
+}
+
+// The sizes of every shard from one actor: requests the shards in key order, DD_TRACKER_SWEEP_BATCH at a time,
+// back to back until each has a size and then one request every DD_TRACKER_SWEEP_INTERVAL. A size change is acted on
+// when the sweep next reaches the shard, instead of when a long-poll to a storage server returns.
+Future<Void> metricsSweep(DataDistributionTracker* self) {
+	// The initial shards are registered one at a time; sweeping while they are would repeat the pass for each.
+	co_await yieldedFuture(self->readyToStart.getFuture());
+	Key cursor = allKeys.begin;
+	bool populated = false;
+	bool missingThisPass = false;
+	while (true) {
+		std::vector<KeyRange> batch;
+		Key next = cursor;
+		while (batch.size() < SERVER_KNOBS->DD_TRACKER_SWEEP_BATCH && next < allKeys.end) {
+			auto it = self->shards->rangeContaining(next);
+			if (it.value().stats.isValid()) {
+				batch.push_back(it.range());
+			} else {
+				missingThisPass = true; // not registered yet: the pass is not complete
+			}
+			next = it.range().end;
+		}
+		if (!batch.empty()) {
+			std::vector<Optional<StorageMetrics>> results =
+			    co_await self->db->getStorageMetricsBatch(batch, CLIENT_KNOBS->STORAGE_METRICS_SHARD_LIMIT);
+			for (size_t i = 0; i < batch.size(); i++) {
+				if (results[i].present()) {
+					applySweptMetrics(self, batch[i], results[i].get());
+				}
+				auto it = self->shards->rangeContaining(batch[i].begin);
+				missingThisPass = missingThisPass || (it.range() == batch[i] && it.value().stats.isValid() &&
+				                                      !it.value().stats->get().present());
+			}
+		}
+		cursor = next;
+		if (cursor >= allKeys.end) {
+			cursor = allKeys.begin;
+			populated = !missingThisPass && !batch.empty();
+			missingThisPass = false;
+		}
+		co_await delay(populated || batch.empty() ? SERVER_KNOBS->DD_TRACKER_SWEEP_INTERVAL : 0.0,
+		               TaskPriority::DataDistribution);
+	}
+}
+
 void restartShardTrackers(DataDistributionTracker* self,
                           KeyRangeRef keys,
                           Optional<ShardMetrics> startingMetrics,
                           bool whenDDInit) {
 	auto ranges = self->shards->getAffectedRangesAfterInsertion(keys, ShardTrackedData());
 	for (int i = 0; i < ranges.size(); i++) {
-		if (!ranges[i].value.trackShard.isValid() && ranges[i].begin != keys.begin) {
+		if (!ranges[i].value.stats.isValid() && ranges[i].begin != keys.begin) {
 			// When starting, key space will be full of "dummy" default constructed entries.
 			// This should happen when called from trackInitialShards()
 			ASSERT(!self->readyToStart.isSet());
@@ -1034,6 +1134,21 @@ void restartShardTrackers(DataDistributionTracker* self,
 
 		ShardTrackedData data;
 		data.stats = shardMetrics;
+		if (usesMetricsTable()) {
+			self->shards->insert(ranges[i], data);
+			startEvaluatorIfNeeded(self, ranges[i]);
+			if (self->shardEncodeLocationMetadata && SERVER_KNOBS->DD_SHARD_USABLE_REGION_CHECK_RATE > 0 &&
+			    self->usableRegions != -1) {
+				ShardTrackedData& inserted = self->shards->rangeContaining(ranges[i].begin).value();
+				if (!SERVER_KNOBS->DD_USABLE_REGION_SWEEP) {
+					inserted.trackUsableRegion =
+					    shardUsableRegions(DataDistributionTracker::SafeAccessor(self), ranges[i]);
+				} else if (self->readyToStart.isSet()) {
+					self->usableRegionNewShards.send(ranges[i]);
+				}
+			}
+			continue;
+		}
 		data.trackShard = SERVER_KNOBS->DD_LAZY_SHARD_TRACKER
 		                      ? lazyShardTracker(DataDistributionTracker::SafeAccessor(self), ranges[i], shardMetrics)
 		                      : shardTracker(DataDistributionTracker::SafeAccessor(self), ranges[i], shardMetrics);
@@ -1389,6 +1504,9 @@ struct DataDistributionTrackerImpl {
 
 	static Future<Void> run(DataDistributionTracker* self, Reference<InitialDataDistribution> initData) {
 		try {
+			if (usesMetricsTable()) {
+				self->actors.add(metricsSweep(self));
+			}
 			co_await trackInitialShards(self, initData);
 			if (*self->trackerCancelled) {
 				co_return;
