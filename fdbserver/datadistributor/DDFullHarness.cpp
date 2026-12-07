@@ -202,6 +202,7 @@ struct Placement {
 	std::map<int, int> movesStarted; // per shard, to see which one a drain leaves behind
 	std::map<int, int> completions; // per shard
 	int cleanedUpMoves = 0; // records removed by a cancellation
+	int anonymousCleanups = 0; // original-format destinations cleared by an encoded-format move
 
 	int numShards() const { return owners.size(); }
 	KeyRange range(int shard) const { return KeyRangeRef(bounds[shard], bounds[shard + 1]); }
@@ -316,6 +317,10 @@ private:
 			p->inflightDestination[shard] = destination;
 		}
 		if (p->persistMoves) {
+			// startMoveShards finds a destination tagged anonymousShardId: it clears it and carries on.
+			if (p->inflightDestination.erase(shard)) {
+				p->anonymousCleanups++;
+			}
 			auto current = p->destinationOf.find(shard);
 			if (current != p->destinationOf.end() && current->second != params.dataMoveId) {
 				// startMoveShards finds another move's destination on the range.
@@ -550,6 +555,7 @@ struct DrainFixture {
 			const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_MAX_FETCHED_UNFINISHED = 30;
 		}
 		const UID ddId(2, 2);
+		ddEnabledState.setShardEncodeLocationMetadata(placement.persistMoves || getenv("DD_FULL_HARNESS_SHARD_ENCODE"));
 		const int numShards = placement.numShards();
 		Database database = DatabaseContext::create(
 		    makeReference<AsyncVar<ClientDBInfo>>(), Never(), LocalityData(), EnableLocalityLoadBalance::False);
@@ -786,6 +792,9 @@ struct RestartScenario {
 	// The original format: the destination of a move in flight stays on the shard in keyServers, with no record, and
 	// the next distributor resumes the shard from it.
 	bool keyServersDestination = false;
+	// Switch the shard location format at every restart, starting from the format `persist` selects: the new
+	// distributor finds in-flight moves written in the other format.
+	bool switchFormat = false;
 	// Share of the records at a kill that the dead distributor had already marked cancelled (Deleting).
 	double cancelledShare = 0;
 	// Exclude, while the distributor is down, a server that a record at the kill is moving a shard to.
@@ -806,7 +815,7 @@ Future<Void> drainWithRestarts(int numServers,
 	const bool verbose = scenario.verbose;
 	const double wallStart = timer();
 	DrainFixture f(numServers, numShards, withTracker, perMachine, persist);
-	f.placement.keyServersDestination = scenario.keyServersDestination;
+	f.placement.keyServersDestination = scenario.keyServersDestination || scenario.switchFormat;
 	co_await delay(30.0);
 
 	std::vector<UID> excluded;
@@ -869,10 +878,13 @@ Future<Void> drainWithRestarts(int numServers,
 		}
 		const double restartAt = now();
 		const double restartWall = timer();
+		if (scenario.switchFormat) {
+			f.placement.persistMoves = !f.placement.persistMoves;
+		}
 		if (traceMemory) {
 			memoryStages = &restartStages;
 		}
-		co_await f.startDD(excluded, /*resume=*/persist || scenario.keyServersDestination);
+		co_await f.startDD(excluded, /*resume=*/persist || scenario.keyServersDestination || scenario.switchFormat);
 		memoryStages = nullptr;
 		while (f.placement.moves == movesBefore && now() - restartAt < 3600.0) {
 			co_await delay(0.5);
@@ -909,7 +921,8 @@ Future<Void> drainWithRestarts(int numServers,
 		          << " restart(s)" << (withTracker ? ", real shard tracker" : "") << ": drained " << held
 		          << " shards in " << now() - drainStart << " simulated s, wall " << timer() - wallStart << " s; "
 		          << f.placement.moves << " moves completed, " << starts - f.placement.moves
-		          << " started and abandoned, " << f.placement.resumedMoves << " resumed from a persisted record"
+		          << " started and abandoned, " << f.placement.resumedMoves << " resumed from a persisted record, "
+		          << f.placement.anonymousCleanups << " original-format destinations cleared by an encoded move"
 		          << std::endl;
 	}
 	int movedTwice = 0;
@@ -1220,6 +1233,21 @@ TEST_CASE("/DataDistribution/FullHarness/RestartMidDrain") {
 	}
 }
 
+// The shard location format changes while moves are in flight, in both directions and back: moves written by the old
+// format are cleared or cancelled by the new one, none is lost, none is done twice, and no record or destination is
+// left.
+TEST_CASE("/DataDistribution/FullHarness/RestartMidDrainFormatSwitch") {
+	for (bool startEncoded : { false, true }) {
+		for (bool withTracker : { false, true }) {
+			RestartScenario scenario;
+			scenario.restarts = 2;
+			scenario.persist = startEncoded;
+			scenario.switchFormat = true;
+			co_await drainWithRestarts(12, 60, 1, 1, withTracker, scenario);
+		}
+	}
+}
+
 // Records the dead distributor had marked cancelled are cleaned up and their shards moved by the exclusion path; a
 // record whose destination was excluded while the distributor was down is still resumed, and that shard moves again.
 TEST_CASE("/DataDistribution/FullHarness/RestartMidDrainPersistedEdgeCases") {
@@ -1348,6 +1376,7 @@ TEST_CASE("/DataDistribution/FullHarness/RestartMidDrainAtScale") {
 	scenario.restarts = envInt("DD_FULL_HARNESS_RESTARTS", 1);
 	scenario.persist = envInt("DD_FULL_HARNESS_PERSIST", 0) != 0;
 	scenario.keyServersDestination = envInt("DD_FULL_HARNESS_KEYSERVERS_DEST", 0) != 0;
+	scenario.switchFormat = envInt("DD_FULL_HARNESS_SWITCH_FORMAT", 0) != 0;
 	scenario.cancelledShare = envInt("DD_FULL_HARNESS_CANCEL_PERCENT", 0) / 100.0;
 	scenario.excludeDestinationAfterKill = envInt("DD_FULL_HARNESS_EXCLUDE_DEST", 0) != 0;
 	scenario.verbose = true;
