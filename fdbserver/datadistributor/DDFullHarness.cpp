@@ -54,6 +54,8 @@ Future<Void> serveFakeServer(StorageServerInterface ssi) {
 			GetStorageMetricsReply reply;
 			reply.available.bytes = 1e12;
 			reply.capacity.bytes = 2e12;
+			// A server that never updates is declared stuck after DD_SS_STUCK_TIME_LIMIT and made undesired.
+			reply.lastUpdate = now();
 			req.reply.send(reply);
 		} else if (res.index() == 2) {
 			std::get<2>(res).send(KeyValueStoreType(KeyValueStoreType::SSD_BTREE_V2));
@@ -185,7 +187,8 @@ struct Placement {
 	// The data move records in the system keyspace: written when a move starts, cleared when it finishes, so a kill
 	// leaves them for the next distributor to resume.
 	struct PersistedMove {
-		int shard;
+		int shard; // the first shard of the move, which covers [shard, lastShard)
+		int lastShard;
 		std::vector<UID> dest;
 		DataMoveMetaData::Phase phase = DataMoveMetaData::Running;
 	};
@@ -204,16 +207,41 @@ struct Placement {
 	int cleanedUpMoves = 0; // records removed by a cancellation
 	int anonymousCleanups = 0; // original-format destinations cleared by an encoded-format move
 
+	// Shards i with i % smallPeriod < smallRun hold only smallBytes, so the tracker merges runs of them.
+	int smallPeriod = 0;
+	int smallRun = 0;
+	int64_t smallBytes = 1000000;
+	std::map<int, int> mergeMoves; // multi-shard moves completed, by number of shards they covered
+	// Servers the test has excluded. A move may be placed on one in the moments after the exclusion, before the team
+	// collection has marked it undesired; such a shard has to move again.
+	std::set<UID> excludedServers;
+	std::set<int> landedOnExcluded;
+
 	int numShards() const { return owners.size(); }
 	KeyRange range(int shard) const { return KeyRangeRef(bounds[shard], bounds[shard + 1]); }
+	KeyRange range(int first, int last) const { return KeyRangeRef(bounds[first], bounds[last]); }
 	int shardOf(KeyRangeRef r) const {
-		for (int i = 0; i < numShards(); i++) {
-			if (bounds[i] == r.begin) {
-				return i;
+		auto it = std::lower_bound(bounds.begin(), bounds.end(), r.begin);
+		ASSERT(it != bounds.end() && *it == r.begin);
+		return it - bounds.begin();
+	}
+	// The shards [first, last) a range covers; its ends are shard boundaries.
+	std::pair<int, int> shardsIn(KeyRangeRef r) const {
+		const int first = shardOf(r);
+		auto it = std::lower_bound(bounds.begin(), bounds.end(), r.end);
+		ASSERT(it != bounds.end() && *it == r.end);
+		return { first, static_cast<int>(it - bounds.begin()) };
+	}
+	int64_t bytesIn(int first, int last) const {
+		int64_t bytes = static_cast<int64_t>(last - first) * shardBytes;
+		if (smallPeriod > 0) {
+			for (int i = first; i < last; i++) {
+				if (i % smallPeriod < smallRun) {
+					bytes += smallBytes - shardBytes;
+				}
 			}
 		}
-		ASSERT(false);
-		return -1;
+		return bytes;
 	}
 	int shardsOn(UID server) const {
 		int n = 0;
@@ -234,8 +262,20 @@ public:
 
 	Future<SourceServers> getSourceServersForRange(const KeyRangeRef range) override {
 		SourceServers s;
-		s.srcServers = placement->owners[placement->shardOf(range)];
-		s.completeSources = s.srcServers;
+		auto [first, last] = placement->shardsIn(range);
+		std::set<UID> all, complete(placement->owners[first].begin(), placement->owners[first].end());
+		for (int i = first; i < last; i++) {
+			all.insert(placement->owners[i].begin(), placement->owners[i].end());
+			std::set<UID> next;
+			for (UID id : placement->owners[i]) {
+				if (complete.count(id)) {
+					next.insert(id);
+				}
+			}
+			complete = std::move(next);
+		}
+		s.srcServers.assign(all.begin(), all.end());
+		s.completeSources.assign(complete.begin(), complete.end());
 		return s;
 	}
 
@@ -250,9 +290,11 @@ public:
 	                             Optional<PromiseStream<Future<Void>>>) override {
 		auto it = placement->records.find(dataMoveId);
 		if (it != placement->records.end()) {
-			auto dest = placement->destinationOf.find(it->second.shard);
-			if (dest != placement->destinationOf.end() && dest->second == dataMoveId) {
-				placement->destinationOf.erase(dest);
+			for (int i = it->second.shard; i < it->second.lastShard; i++) {
+				auto dest = placement->destinationOf.find(i);
+				if (dest != placement->destinationOf.end() && dest->second == dataMoveId) {
+					placement->destinationOf.erase(dest);
+				}
 			}
 			placement->records.erase(it);
 			placement->cleanedUpMoves++;
@@ -262,14 +304,15 @@ public:
 
 	// What a storage server answers the shard tracker: the shard's size once, then nothing until the size leaves the
 	// bounds the tracker derived from it.
-	Future<std::pair<Optional<StorageMetrics>, int>> waitStorageMetrics(KeyRange const&,
+	Future<std::pair<Optional<StorageMetrics>, int>> waitStorageMetrics(KeyRange const& range,
 	                                                                    StorageMetrics const& min,
 	                                                                    StorageMetrics const& max,
 	                                                                    StorageMetrics const&,
 	                                                                    int,
 	                                                                    int) const override {
 		StorageMetrics m;
-		m.bytes = placement->shardBytes;
+		auto [first, last] = placement->shardsIn(range);
+		m.bytes = placement->bytesIn(first, last);
 		if (!m.allLessOrEqual(max) || !min.allLessOrEqual(m)) {
 			return std::make_pair(Optional<StorageMetrics>(m), 1);
 		}
@@ -292,7 +335,8 @@ public:
 private:
 	static Future<Void> runMove(Placement* p, MoveKeysParams params) {
 		KeyRange range = params.keys.present() ? params.keys.get() : params.ranges.get().front();
-		const int shard = p->shardOf(range);
+		auto [first, last] = p->shardsIn(range);
+		const int shard = first;
 		p->movesStarted[shard]++;
 		const int epoch = p->epoch;
 		std::vector<UID> destination = params.destinationTeam;
@@ -314,28 +358,41 @@ private:
 			if (p->inflightDestination.count(shard)) {
 				p->resumedMoves++;
 			}
-			p->inflightDestination[shard] = destination;
+			for (int i = first; i < last; i++) {
+				p->inflightDestination[i] = destination;
+			}
 		}
 		if (p->persistMoves) {
-			// startMoveShards finds a destination tagged anonymousShardId: it clears it and carries on.
-			if (p->inflightDestination.erase(shard)) {
-				p->anonymousCleanups++;
-			}
-			auto current = p->destinationOf.find(shard);
-			if (current != p->destinationOf.end() && current->second != params.dataMoveId) {
-				// startMoveShards finds another move's destination on the range.
-				if (!params.cancelConflictingDataMoves) {
-					throw movekeys_conflict();
+			for (int i = first; i < last; i++) {
+				// startMoveShards finds a destination tagged anonymousShardId: it clears it and carries on.
+				if (p->inflightDestination.erase(i)) {
+					p->anonymousCleanups++;
 				}
-				p->records.erase(current->second);
-				p->cleanedUpMoves++;
-				p->destinationOf.erase(current);
+				auto current = p->destinationOf.find(i);
+				if (current != p->destinationOf.end() && current->second != params.dataMoveId) {
+					// startMoveShards finds another move's destination on the range.
+					if (!params.cancelConflictingDataMoves) {
+						throw movekeys_conflict();
+					}
+					const UID other = current->second;
+					auto record = p->records.find(other);
+					if (record != p->records.end()) {
+						for (int j = record->second.shard; j < record->second.lastShard; j++) {
+							p->destinationOf.erase(j);
+						}
+						p->records.erase(record);
+					}
+					p->destinationOf.erase(i);
+					p->cleanedUpMoves++;
+				}
 			}
 			if (p->records.count(params.dataMoveId)) {
 				p->resumedMoves++;
 			}
-			p->records[params.dataMoveId] = { shard, destination };
-			p->destinationOf[shard] = params.dataMoveId;
+			p->records[params.dataMoveId] = { first, last, destination };
+			for (int i = first; i < last; i++) {
+				p->destinationOf[i] = params.dataMoveId;
+			}
 		}
 		co_await delay(p->fetchSeconds * (0.5 + deterministicRandom()->random01()));
 		if (p->epoch != epoch) {
@@ -348,14 +405,24 @@ private:
 			p->liveMoves.erase(params.dataMoveId);
 			co_await Future<Void>(Never());
 		}
-		p->owners[shard] = destination;
-		auto current = p->destinationOf.find(shard);
-		if (current != p->destinationOf.end() && current->second == params.dataMoveId) {
-			p->destinationOf.erase(current);
+		const bool onExcluded = std::any_of(
+		    destination.begin(), destination.end(), [&](UID id) { return p->excludedServers.count(id) > 0; });
+		for (int i = first; i < last; i++) {
+			p->owners[i] = destination;
+			if (onExcluded) {
+				p->landedOnExcluded.insert(i);
+			}
+			auto current = p->destinationOf.find(i);
+			if (current != p->destinationOf.end() && current->second == params.dataMoveId) {
+				p->destinationOf.erase(current);
+			}
+			p->inflightDestination.erase(i);
+			p->completions[i]++;
 		}
 		p->records.erase(params.dataMoveId);
-		p->inflightDestination.erase(shard);
-		p->completions[shard]++;
+		if (last - first > 1) {
+			p->mergeMoves[last - first]++;
+		}
 		p->moves++;
 	}
 };
@@ -499,9 +566,13 @@ struct DrainFixture {
 	             int numShards,
 	             bool withTracker = false,
 	             int serversPerMachine = 1,
-	             bool persistMoves = false)
+	             bool persistMoves = false,
+	             int smallPeriod = 0,
+	             int smallRun = 0)
 	  : withTracker(withTracker) {
 		placement.persistMoves = persistMoves;
+		placement.smallPeriod = smallPeriod;
+		placement.smallRun = smallRun;
 		ddEnabledState.setShardEncodeLocationMetadata(persistMoves || getenv("DD_FULL_HARNESS_SHARD_ENCODE"));
 		markMemory("start");
 		const int numMachines = (numServers + serversPerMachine - 1) / serversPerMachine;
@@ -618,15 +689,21 @@ struct DrainFixture {
 		}
 		init->shards.push_back(DDShardInfo(allKeys.end));
 		for (auto const& [id, pm] : placement.records) {
-			DataMoveMetaData meta(id, placement.range(pm.shard));
+			const KeyRange moveRange = placement.range(pm.shard, pm.lastShard);
+			DataMoveMetaData meta(id, moveRange);
 			meta.setPhase(pm.phase);
-			meta.src.insert(placement.owners[pm.shard].begin(), placement.owners[pm.shard].end());
+			for (int i = pm.shard; i < pm.lastShard; i++) {
+				meta.src.insert(placement.owners[i].begin(), placement.owners[i].end());
+			}
 			meta.dest.insert(pm.dest.begin(), pm.dest.end());
 			auto dataMove = std::make_shared<DataMove>(meta, /*restore=*/true);
-			dataMove->primarySrc = placement.owners[pm.shard];
+			dataMove->primarySrc.assign(meta.src.begin(), meta.src.end());
 			dataMove->primaryDest = pm.dest;
-			dataMove->validateShard(init->shards[pm.shard], placement.range(pm.shard));
-			init->dataMoveMap.insert(placement.range(pm.shard), dataMove);
+			// The distributor checks the data move against every shard it covers.
+			for (int i = pm.shard; i < pm.lastShard; i++) {
+				dataMove->validateShard(init->shards[i], placement.range(i));
+			}
+			init->dataMoveMap.insert(moveRange, dataMove);
 		}
 		markMemory("initData");
 
@@ -795,6 +872,9 @@ struct RestartScenario {
 	// Switch the shard location format at every restart, starting from the format `persist` selects: the new
 	// distributor finds in-flight moves written in the other format.
 	bool switchFormat = false;
+	// Shards i with i % smallPeriod < smallRun are tiny, so the real tracker merges runs of them: multi-shard moves.
+	int smallPeriod = 0;
+	int smallRun = 0;
 	// Share of the records at a kill that the dead distributor had already marked cancelled (Deleting).
 	double cancelledShare = 0;
 	// Exclude, while the distributor is down, a server that a record at the kill is moving a shard to.
@@ -814,7 +894,7 @@ Future<Void> drainWithRestarts(int numServers,
 	const bool persist = scenario.persist;
 	const bool verbose = scenario.verbose;
 	const double wallStart = timer();
-	DrainFixture f(numServers, numShards, withTracker, perMachine, persist);
+	DrainFixture f(numServers, numShards, withTracker, perMachine, persist, scenario.smallPeriod, scenario.smallRun);
 	f.placement.keyServersDestination = scenario.keyServersDestination || scenario.switchFormat;
 	co_await delay(30.0);
 
@@ -823,6 +903,7 @@ Future<Void> drainWithRestarts(int numServers,
 	for (int k = 0; k < numExcluded; k++) {
 		const StorageServerInterface& ssi = f.servers[(static_cast<int64_t>(k) * numServers) / numExcluded];
 		excluded.push_back(ssi.id());
+		f.placement.excludedServers.insert(ssi.id());
 		held += f.placement.shardsOn(ssi.id());
 		f.tc->setExcluded(AddressExclusion(ssi.address().ip, ssi.address().port));
 	}
@@ -872,6 +953,7 @@ Future<Void> drainWithRestarts(int numServers,
 				});
 				if (fresh != pm.dest.end()) {
 					excluded.push_back(*fresh);
+					f.placement.excludedServers.insert(*fresh);
 					break;
 				}
 			}
@@ -925,24 +1007,77 @@ Future<Void> drainWithRestarts(int numServers,
 		          << f.placement.anonymousCleanups << " original-format destinations cleared by an encoded move"
 		          << std::endl;
 	}
-	int movedTwice = 0;
+	int movedTwice = 0, movedAgainAfterExcluded = 0;
 	for (auto const& [shard, count] : f.placement.completions) {
-		movedTwice += count > 1;
+		if (count > 1) {
+			(f.placement.landedOnExcluded.count(shard) ? movedAgainAfterExcluded : movedTwice)++;
+		}
 	}
 	if (verbose) {
 		std::cout << "  " << f.placement.cleanedUpMoves << " persisted moves cancelled and cleaned up, " << movedTwice
-		          << " shards moved more than once" << std::endl;
+		          << " shards moved more than once, " << movedAgainAfterExcluded
+		          << " more because the first move landed on an excluded server" << std::endl;
 	}
-	if (scenario.excludeDestinationAfterKill) {
+	const bool merging = scenario.smallPeriod > 0;
+	if (merging) {
+		// Merge moves are moves too, and a restart repeats merges whose result the keyServers entries do not show.
+		ASSERT_GE(f.placement.moves, held);
+	} else if (scenario.excludeDestinationAfterKill) {
 		// The resumed move may land on a server excluded in the meantime; that shard moves again.
 		ASSERT_GE(f.placement.moves, held);
 	} else {
 		// A shard moves off an excluded server once; a move killed with the distributor is redone, never completed
 		// twice.
-		ASSERT_EQ(f.placement.moves, held);
+		const int landedAndMoved = movedAgainAfterExcluded;
+		if (f.placement.moves != held + landedAndMoved || movedTwice != 0) {
+			std::cout << "  UNEXPECTED: persist=" << persist
+			          << " keyServersDestination=" << scenario.keyServersDestination
+			          << " switchFormat=" << scenario.switchFormat << " tracker=" << withTracker
+			          << " moves=" << f.placement.moves << " held=" << held << " movedTwice=" << movedTwice
+			          << " started=" << starts << std::endl;
+			int shown = 0;
+			for (auto const& [shard, count] : f.placement.completions) {
+				if (shown < 8 && (count > 1 || f.placement.owners[shard].empty())) {
+					std::cout << "    shard " << shard << " completions " << count << std::endl;
+					shown++;
+				}
+			}
+			if (getenv("DD_FULL_HARNESS_KEEP_TRACE")) {
+				flushTraceFileVoid();
+				co_await Future<Void>(Never());
+			}
+		}
+		ASSERT_EQ(f.placement.moves, held + landedAndMoved);
 		ASSERT_EQ(movedTwice, 0);
 	}
 	ASSERT_GE(starts, held);
+	if (merging) {
+		int shardsInMerges = 0;
+		for (auto const& [shards, count] : f.placement.mergeMoves) {
+			shardsInMerges += shards * count;
+		}
+		int trackedRanges = 0, inconsistent = 0;
+		for (auto it = f.trackedShards.ranges().begin(); it != f.trackedShards.ranges().end(); ++it) {
+			trackedRanges++;
+			auto [first, last] = f.placement.shardsIn(it.range());
+			bool running = false;
+			for (int i = first; i < last; i++) {
+				running = running || f.placement.runningOnShard.count(i);
+				if (f.placement.owners[i] != f.placement.owners[first]) {
+					inconsistent += !running;
+					break;
+				}
+			}
+		}
+		if (verbose) {
+			std::cout << "  merges: " << f.placement.mergeMoves.size() << " distinct sizes, " << shardsInMerges
+			          << " shards moved as part of a multi-shard move; tracker holds " << trackedRanges
+			          << " ranges for " << numShards << " shards, " << inconsistent
+			          << " of them spanning shards on different teams with no move running" << std::endl;
+		}
+		ASSERT(!f.placement.mergeMoves.empty());
+		ASSERT_EQ(inconsistent, 0);
+	}
 	// No data move record is left behind, apart from those of moves still running when the drain is declared done: the
 	// team collection keeps sending relocations for healthy teams.
 	int orphans = 0;
@@ -1143,6 +1278,16 @@ TEST_CASE("/DataDistribution/FullHarness/DrainAtScale") {
 		held += f.placement.shardsOn(ssi.id());
 		f.tc->setExcluded(AddressExclusion(ssi.address().ip, ssi.address().port));
 	}
+	std::set<int> heldShards;
+	for (int i = 0; i < f.placement.numShards(); i++) {
+		for (UID id : excluded) {
+			if (std::find(f.placement.owners[i].begin(), f.placement.owners[i].end(), id) !=
+			    f.placement.owners[i].end()) {
+				heldShards.insert(i);
+				break;
+			}
+		}
+	}
 	auto stillOnExcluded = [&]() {
 		int n = 0;
 		for (UID id : excluded) {
@@ -1173,6 +1318,33 @@ TEST_CASE("/DataDistribution/FullHarness/DrainAtScale") {
 		co_await Future<Void>(Never());
 	}
 	ASSERT_EQ(stillOnExcluded(), 0);
+	{
+		// Which shards the moves were for.
+		int heldOnce = 0, heldMore = 0, otherShards = 0, otherMoves = 0;
+		std::vector<int> examples;
+		for (auto const& [shard, count] : f.placement.completions) {
+			if (heldShards.count(shard)) {
+				(count == 1 ? heldOnce : heldMore)++;
+			} else {
+				otherShards++;
+				otherMoves += count;
+				if (examples.size() < 5) {
+					examples.push_back(shard);
+				}
+			}
+		}
+		std::cout << "  moves by shard: " << heldOnce << " shards on an excluded server moved once, " << heldMore
+		          << " more than once; " << otherShards << " shards not on an excluded server moved (" << otherMoves
+		          << " moves)" << std::endl;
+		for (int shard : examples) {
+			std::cout << "    shard " << shard << " owners now " << describe(f.placement.owners[shard]) << " starts "
+			          << f.placement.movesStarted[shard] << std::endl;
+		}
+		if (otherShards > 0 && getenv("DD_FULL_HARNESS_KEEP_TRACE")) {
+			flushTraceFileVoid();
+			co_await Future<Void>(Never());
+		}
+	}
 	if (!stages.empty()) {
 		co_await delay(60.0);
 		stages.push_back(takeMemoryStage("after drain"));
@@ -1245,6 +1417,21 @@ TEST_CASE("/DataDistribution/FullHarness/RestartMidDrainFormatSwitch") {
 			scenario.switchFormat = true;
 			co_await drainWithRestarts(12, 60, 1, 1, withTracker, scenario);
 		}
+	}
+}
+
+// The tracker merges runs of tiny shards: multi-shard moves, with a persisted record covering several shards, killed in
+// flight and resumed, in both formats.
+TEST_CASE("/DataDistribution/FullHarness/RestartMidDrainWithMerges") {
+	for (bool persist : { false, true }) {
+		RestartScenario scenario;
+		scenario.restarts = 2;
+		scenario.persist = persist;
+		scenario.keyServersDestination = !persist;
+		scenario.smallPeriod = 10;
+		scenario.smallRun = 4;
+		scenario.verbose = getenv("DD_FULL_HARNESS_VERBOSE") != nullptr;
+		co_await drainWithRestarts(12, 300, 1, 1, /*withTracker=*/true, scenario);
 	}
 }
 
@@ -1377,6 +1564,8 @@ TEST_CASE("/DataDistribution/FullHarness/RestartMidDrainAtScale") {
 	scenario.persist = envInt("DD_FULL_HARNESS_PERSIST", 0) != 0;
 	scenario.keyServersDestination = envInt("DD_FULL_HARNESS_KEYSERVERS_DEST", 0) != 0;
 	scenario.switchFormat = envInt("DD_FULL_HARNESS_SWITCH_FORMAT", 0) != 0;
+	scenario.smallPeriod = envInt("DD_FULL_HARNESS_SMALL_PERIOD", 0);
+	scenario.smallRun = envInt("DD_FULL_HARNESS_SMALL_RUN", 0);
 	scenario.cancelledShare = envInt("DD_FULL_HARNESS_CANCEL_PERCENT", 0) / 100.0;
 	scenario.excludeDestinationAfterKill = envInt("DD_FULL_HARNESS_EXCLUDE_DEST", 0) != 0;
 	scenario.verbose = true;
