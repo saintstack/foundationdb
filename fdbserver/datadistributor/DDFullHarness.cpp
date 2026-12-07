@@ -55,7 +55,9 @@ Future<Void> serveFakeServer(StorageServerInterface ssi) {
 			reply.available.bytes = 1e12;
 			reply.capacity.bytes = 2e12;
 			// A server that never updates is declared stuck after DD_SS_STUCK_TIME_LIMIT and made undesired.
-			reply.lastUpdate = now();
+			if (!getenv("DD_FULL_HARNESS_STALE_METRICS")) {
+				reply.lastUpdate = now();
+			}
 			req.reply.send(reply);
 		} else if (res.index() == 2) {
 			std::get<2>(res).send(KeyValueStoreType(KeyValueStoreType::SSD_BTREE_V2));
