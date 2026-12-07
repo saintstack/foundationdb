@@ -516,6 +516,13 @@ struct DrainFixture {
 	// A distributor over the current placement, as a new one reads it from the system keyspace at startup. Exclusions
 	// are known before the team collection starts.
 	Future<Void> startDD(std::vector<UID> excluded = {}, bool resume = false) {
+		if (getenv("DD_FULL_HARNESS_REACTION_DELAY")) {
+			const_cast<ServerKnobs*>(SERVER_KNOBS)->INITIAL_FAILURE_REACTION_DELAY =
+			    atof(getenv("DD_FULL_HARNESS_REACTION_DELAY"));
+		}
+		if (getenv("DD_FULL_HARNESS_CHECK_TEAM_DELAY")) {
+			const_cast<ServerKnobs*>(SERVER_KNOBS)->CHECK_TEAM_DELAY = atof(getenv("DD_FULL_HARNESS_CHECK_TEAM_DELAY"));
+		}
 		if (getenv("DD_FULL_HARNESS_ADOPT")) {
 			const_cast<ServerKnobs*>(SERVER_KNOBS)->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE = true;
 		}
