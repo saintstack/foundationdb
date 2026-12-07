@@ -193,6 +193,11 @@ struct Placement {
 	std::map<UID, PersistedMove> records; // the \xff/dataMoves/ entries, by data move id
 	std::map<int, UID> destinationOf; // the data move id keyServers holds as a shard's destination
 	std::set<UID> liveMoves; // moves of the current distributor that are still running
+	// The original format: a move in flight is only a destination list on the shard in keyServers, tagged with
+	// anonymousShardId, and no data move record exists.
+	bool keyServersDestination = false;
+	std::map<int, std::vector<UID>> inflightDestination; // by shard
+	std::map<int, int> runningOnShard;
 	int resumedMoves = 0; // moves started again under the id of a persisted record
 	std::map<int, int> movesStarted; // per shard, to see which one a drain leaves behind
 	std::map<int, int> completions; // per shard
@@ -294,9 +299,22 @@ private:
 		struct LiveMove {
 			Placement* p;
 			UID id;
-			~LiveMove() { p->liveMoves.erase(id); }
-		} liveMove{ p, params.dataMoveId };
+			int shard;
+			~LiveMove() {
+				p->liveMoves.erase(id);
+				if (--p->runningOnShard[shard] == 0) {
+					p->runningOnShard.erase(shard);
+				}
+			}
+		} liveMove{ p, params.dataMoveId, shard };
 		p->liveMoves.insert(params.dataMoveId);
+		p->runningOnShard[shard]++;
+		if (p->keyServersDestination && !p->persistMoves) {
+			if (p->inflightDestination.count(shard)) {
+				p->resumedMoves++;
+			}
+			p->inflightDestination[shard] = destination;
+		}
 		if (p->persistMoves) {
 			auto current = p->destinationOf.find(shard);
 			if (current != p->destinationOf.end() && current->second != params.dataMoveId) {
@@ -331,6 +349,7 @@ private:
 			p->destinationOf.erase(current);
 		}
 		p->records.erase(params.dataMoveId);
+		p->inflightDestination.erase(shard);
 		p->completions[shard]++;
 		p->moves++;
 	}
@@ -580,6 +599,15 @@ struct DrainFixture {
 				info.destId = destination->second;
 				init->primaryTeams.insert(pm.dest);
 			}
+			auto inflight = placement.inflightDestination.find(i);
+			if (inflight != placement.inflightDestination.end()) {
+				// What getInitialDataDistribution() reads for a shard in the middle of an original-format move.
+				info.hasDest = true;
+				info.primaryDest = inflight->second;
+				info.srcId = anonymousShardId;
+				info.destId = anonymousShardId;
+				init->primaryTeams.insert(inflight->second);
+			}
 			init->shards.push_back(info);
 		}
 		init->shards.push_back(DDShardInfo(allKeys.end));
@@ -755,6 +783,9 @@ struct RestartScenario {
 	// the remaining work from the exclusions alone: moves in flight at the kill are abandoned and the shards they
 	// covered are found on excluded servers again.
 	bool persist = false;
+	// The original format: the destination of a move in flight stays on the shard in keyServers, with no record, and
+	// the next distributor resumes the shard from it.
+	bool keyServersDestination = false;
 	// Share of the records at a kill that the dead distributor had already marked cancelled (Deleting).
 	double cancelledShare = 0;
 	// Exclude, while the distributor is down, a server that a record at the kill is moving a shard to.
@@ -775,6 +806,7 @@ Future<Void> drainWithRestarts(int numServers,
 	const bool verbose = scenario.verbose;
 	const double wallStart = timer();
 	DrainFixture f(numServers, numShards, withTracker, perMachine, persist);
+	f.placement.keyServersDestination = scenario.keyServersDestination;
 	co_await delay(30.0);
 
 	std::vector<UID> excluded;
@@ -803,7 +835,7 @@ Future<Void> drainWithRestarts(int numServers,
 			break;
 		}
 		const int movesBefore = f.placement.moves;
-		const size_t persistedAtKill = f.placement.records.size();
+		const size_t persistedAtKill = f.placement.records.size() + f.placement.inflightDestination.size();
 		const uint64_t rssBefore = getResidentMemoryUsage();
 		std::vector<MemoryStage> restartStages;
 		const bool traceMemory = verbose && getenv("DD_FULL_HARNESS_MEMORY");
@@ -840,7 +872,7 @@ Future<Void> drainWithRestarts(int numServers,
 		if (traceMemory) {
 			memoryStages = &restartStages;
 		}
-		co_await f.startDD(excluded, /*resume=*/persist);
+		co_await f.startDD(excluded, /*resume=*/persist || scenario.keyServersDestination);
 		memoryStages = nullptr;
 		while (f.placement.moves == movesBefore && now() - restartAt < 3600.0) {
 			co_await delay(0.5);
@@ -920,6 +952,15 @@ Future<Void> drainWithRestarts(int numServers,
 		          << " moves running, " << orphans << " records of no running move" << std::endl;
 	}
 	ASSERT_EQ(orphans, 0);
+	int orphanDestinations = 0;
+	for (auto const& [shard, dest] : f.placement.inflightDestination) {
+		orphanDestinations += f.placement.runningOnShard.count(shard) == 0;
+	}
+	if (verbose) {
+		std::cout << "  " << f.placement.inflightDestination.size() << " destinations left in keyServers, "
+		          << orphanDestinations << " of a move that is not running" << std::endl;
+	}
+	ASSERT_EQ(orphanDestinations, 0);
 
 	std::map<ddstate::ConditionType, int> conditions =
 	    ddstate::countByType(ddstate::evaluate(f.snapshot(excluded), /*expectedTeamSize=*/3));
@@ -1170,6 +1211,13 @@ TEST_CASE("/DataDistribution/FullHarness/RestartMidDrain") {
 			co_await drainWithRestarts(12, 60, 1, 1, withTracker, scenario);
 		}
 	}
+	// The original format, which almost every cluster runs.
+	for (bool withTracker : { false, true }) {
+		RestartScenario scenario;
+		scenario.restarts = 2;
+		scenario.keyServersDestination = true;
+		co_await drainWithRestarts(12, 60, 1, 1, withTracker, scenario);
+	}
 }
 
 // Records the dead distributor had marked cancelled are cleaned up and their shards moved by the exclusion path; a
@@ -1299,6 +1347,7 @@ TEST_CASE("/DataDistribution/FullHarness/RestartMidDrainAtScale") {
 	RestartScenario scenario;
 	scenario.restarts = envInt("DD_FULL_HARNESS_RESTARTS", 1);
 	scenario.persist = envInt("DD_FULL_HARNESS_PERSIST", 0) != 0;
+	scenario.keyServersDestination = envInt("DD_FULL_HARNESS_KEYSERVERS_DEST", 0) != 0;
 	scenario.cancelledShare = envInt("DD_FULL_HARNESS_CANCEL_PERCENT", 0) / 100.0;
 	scenario.excludeDestinationAfterKill = envInt("DD_FULL_HARNESS_EXCLUDE_DEST", 0) != 0;
 	scenario.verbose = true;
