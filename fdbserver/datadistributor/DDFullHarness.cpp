@@ -185,6 +185,9 @@ struct Placement {
 	double finishSeconds = 1.0;
 	int moves = 0;
 	int epoch = 0; // changes when the distributor is killed: a dead distributor's moves never complete
+	// Batched size reads of shards from this one on fail, as when their servers do not answer.
+	int unreadableFrom = std::numeric_limits<int>::max();
+	mutable int batchReads = 0;
 
 	// The data move records in the system keyspace: written when a move starts, cleared when it finishes, so a kill
 	// leaves them for the next distributor to resume.
@@ -324,9 +327,14 @@ public:
 	                                                                     int) const override {
 		std::vector<Optional<StorageMetrics>> results;
 		results.reserve(ranges.size());
+		placement->batchReads++;
 		for (auto const& range : ranges) {
 			StorageMetrics m;
 			auto [first, last] = placement->shardsIn(range);
+			if (last > placement->unreadableFrom) {
+				results.push_back(Optional<StorageMetrics>());
+				continue;
+			}
 			m.bytes = placement->bytesIn(first, last);
 			results.push_back(m);
 		}
@@ -1585,6 +1593,117 @@ TEST_CASE("/DataDistribution/FullHarness/UsableRegionSweep") {
 	std::set<Key> swept = co_await populateRegionRequests(numShards, /*sweep=*/true);
 	ASSERT_EQ(static_cast<int>(perShard.size()), numShards);
 	ASSERT(swept == perShard);
+}
+
+// Sizes the sweep cannot read are not made up: those shards stay without a size, so nothing is split or merged on a
+// guess, the retries back off, and once the reads work every shard has its real size.
+TEST_CASE("/DataDistribution/FullHarness/SweepUnreadableShards") {
+	const int numShards = 20;
+	const int readable = 10;
+	auto* knobs = const_cast<ServerKnobs*>(SERVER_KNOBS);
+	const bool savedTable = knobs->DD_TRACK_METRICS_TABLE;
+	const bool savedPhysical = knobs->ENABLE_DD_PHYSICAL_SHARD;
+	knobs->DD_TRACK_METRICS_TABLE = true;
+	knobs->ENABLE_DD_PHYSICAL_SHARD = false;
+
+	Placement placement;
+	placement.shardBytes = untouchedShardBytes(numShards);
+	placement.unreadableFrom = readable;
+	placement.bounds.push_back(allKeys.begin);
+	for (int i = 1; i < numShards; i++) {
+		placement.bounds.push_back(Key(format("k%08d", i)));
+	}
+	placement.bounds.push_back(allKeys.end);
+	const std::vector<UID> team = { UID(1, 0), UID(2, 0), UID(3, 0) };
+	for (int i = 0; i < numShards; i++) {
+		placement.owners.push_back(team);
+	}
+
+	const UID ddId(3, 3);
+	Database database = DatabaseContext::create(
+	    makeReference<AsyncVar<ClientDBInfo>>(), Never(), LocalityData(), EnableLocalityLoadBalance::False);
+	auto txn = makeReference<PlacementTxn>(database, &placement);
+	Reference<InitialDataDistribution> init = makeReference<InitialDataDistribution>();
+	init->mode = 1;
+	auto shardsAffected = makeReference<ShardsAffectedByTeamFailure>();
+	for (int i = 0; i < numShards; i++) {
+		DDShardInfo info(placement.bounds[i]);
+		info.primarySrc = team;
+		init->shards.push_back(info);
+		shardsAffected->defineShard(placement.range(i));
+		shardsAffected->moveShard(placement.range(i), { ShardsAffectedByTeamFailure::Team(team, true) });
+		shardsAffected->finishMove(placement.range(i));
+	}
+	init->shards.push_back(DDShardInfo(allKeys.end));
+	init->primaryTeams.insert(team);
+
+	PromiseStream<RelocateShard> relocations;
+	FutureStream<RelocateShard> relocationsIn = relocations.getFuture();
+	PromiseStream<GetMetricsRequest> shardMetrics;
+	PromiseStream<GetTopKMetricsRequest> topKMetrics;
+	PromiseStream<Promise<int64_t>> averageShardBytes;
+	PromiseStream<GetMetricsListRequest> shardMetricsList;
+	PromiseStream<RebalanceStorageQueueRequest> triggerStorageQueueRebalance;
+	PromiseStream<BulkLoadShardRequest> triggerShardBulkLoading;
+	Promise<Void> trackerReady;
+	KeyRangeMap<ShardTrackedData> trackedShards;
+	bool trackerCancelled = false;
+	auto zeroHealthyTeams = makeReference<AsyncVar<bool>>(false);
+	Reference<IDDShardTracker> tracker = makeDDShardTracker(
+	    DataDistributionTrackerInitParams{ .db = txn,
+	                                       .distributorId = ddId,
+	                                       .readyToStart = trackerReady,
+	                                       .output = relocations,
+	                                       .shardsAffectedByTeamFailure = shardsAffected,
+	                                       .physicalShardCollection = makeReference<PhysicalShardCollection>(txn),
+	                                       .bulkLoadTaskCollection = makeReference<BulkLoadTaskCollection>(ddId),
+	                                       .anyZeroHealthyTeams = zeroHealthyTeams,
+	                                       .shards = &trackedShards,
+	                                       .trackerCancelled = &trackerCancelled,
+	                                       .usableRegions = 1,
+	                                       .shardEncodeLocationMetadata = false });
+	Future<Void> running = tracker->run(init,
+	                                    shardMetrics.getFuture(),
+	                                    topKMetrics.getFuture(),
+	                                    shardMetricsList.getFuture(),
+	                                    averageShardBytes.getFuture(),
+	                                    triggerStorageQueueRebalance.getFuture(),
+	                                    triggerShardBulkLoading.getFuture());
+
+	auto sized = [&](int shard) {
+		auto const& stats = trackedShards[placement.bounds[shard]].stats;
+		return stats.isValid() && stats->get().present();
+	};
+	auto sizedShards = [&]() {
+		int n = 0;
+		for (int i = 0; i < numShards; i++) {
+			n += sized(i);
+		}
+		return n;
+	};
+
+	co_await delay(60.0);
+	ASSERT_EQ(sizedShards(), readable);
+	for (int i = 0; i < readable; i++) {
+		ASSERT_EQ(trackedShards[placement.bounds[i]].stats->get().get().metrics.bytes, placement.shardBytes);
+	}
+	ASSERT(!relocationsIn.isReady());
+	// One pass per DD_TRACKER_SWEEP_INTERVAL would be 60 passes; backing off doubles the wait up to 30 s.
+	ASSERT_LT(placement.batchReads, 12);
+
+	placement.unreadableFrom = std::numeric_limits<int>::max();
+	co_await delay(70.0);
+	ASSERT_EQ(sizedShards(), numShards);
+	for (int i = 0; i < numShards; i++) {
+		ASSERT_EQ(trackedShards[placement.bounds[i]].stats->get().get().metrics.bytes, placement.shardBytes);
+	}
+	ASSERT(!relocationsIn.isReady());
+
+	trackerCancelled = true;
+	running.cancel();
+	co_await delay(2.0);
+	knobs->DD_TRACK_METRICS_TABLE = savedTable;
+	knobs->ENABLE_DD_PHYSICAL_SHARD = savedPhysical;
 }
 
 // The same at the sizes of DrainAtScale (same switches), plus DD_FULL_HARNESS_RESTARTS (default 1). Prints the time to
