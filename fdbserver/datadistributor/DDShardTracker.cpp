@@ -1064,12 +1064,16 @@ void applySweptMetrics(DataDistributionTracker* self, KeyRangeRef keys, StorageM
 // The sizes of every shard from one actor: requests the shards in key order, DD_TRACKER_SWEEP_BATCH at a time,
 // back to back until each has a size and then one request every DD_TRACKER_SWEEP_INTERVAL. A size change is acted on
 // when the sweep next reaches the shard, instead of when a long-poll to a storage server returns.
+// A shard whose size cannot be read stays without one: nothing is substituted, so dbSizeEstimate and the maximum shard
+// size only ever see real sizes. Passes that leave shards without a size back off up to 30 s and trace it.
 Future<Void> metricsSweep(DataDistributionTracker* self) {
 	// The initial shards are registered one at a time; sweeping while they are would repeat the pass for each.
 	co_await yieldedFuture(self->readyToStart.getFuture());
 	Key cursor = allKeys.begin;
 	bool populated = false;
-	bool missingThisPass = false;
+	int missingInPass = 0;
+	Optional<KeyRange> firstMissing;
+	double retryDelay = SERVER_KNOBS->DD_TRACKER_SWEEP_INTERVAL;
 	while (true) {
 		std::vector<KeyRange> batch;
 		Key next = cursor;
@@ -1078,7 +1082,10 @@ Future<Void> metricsSweep(DataDistributionTracker* self) {
 			if (it.value().stats.isValid()) {
 				batch.push_back(it.range());
 			} else {
-				missingThisPass = true; // not registered yet: the pass is not complete
+				missingInPass++; // not registered yet
+				if (!firstMissing.present()) {
+					firstMissing = KeyRange(it.range());
+				}
 			}
 			next = it.range().end;
 		}
@@ -1090,18 +1097,34 @@ Future<Void> metricsSweep(DataDistributionTracker* self) {
 					applySweptMetrics(self, batch[i], results[i].get());
 				}
 				auto it = self->shards->rangeContaining(batch[i].begin);
-				missingThisPass = missingThisPass || (it.range() == batch[i] && it.value().stats.isValid() &&
-				                                      !it.value().stats->get().present());
+				if (it.range() == batch[i] && it.value().stats.isValid() && !it.value().stats->get().present()) {
+					missingInPass++;
+					if (!firstMissing.present()) {
+						firstMissing = batch[i];
+					}
+				}
 			}
 		}
 		cursor = next;
+		double pause = populated || batch.empty() ? SERVER_KNOBS->DD_TRACKER_SWEEP_INTERVAL : 0.0;
 		if (cursor >= allKeys.end) {
 			cursor = allKeys.begin;
-			populated = !missingThisPass && !batch.empty();
-			missingThisPass = false;
+			populated = missingInPass == 0 && !batch.empty();
+			if (missingInPass > 0) {
+				retryDelay = std::min(std::max(retryDelay * 2, SERVER_KNOBS->DD_TRACKER_SWEEP_INTERVAL), 30.0);
+				pause = retryDelay;
+				TraceEvent(SevWarn, "ShardSizesMissing", self->distributorId)
+				    .suppressFor(60.0)
+				    .detail("Shards", missingInPass)
+				    .detail("First", firstMissing.get())
+				    .detail("RetryDelay", retryDelay);
+			} else {
+				retryDelay = SERVER_KNOBS->DD_TRACKER_SWEEP_INTERVAL;
+			}
+			missingInPass = 0;
+			firstMissing = Optional<KeyRange>();
 		}
-		co_await delay(populated || batch.empty() ? SERVER_KNOBS->DD_TRACKER_SWEEP_INTERVAL : 0.0,
-		               TaskPriority::DataDistribution);
+		co_await delay(pause, TaskPriority::DataDistribution);
 	}
 }
 
