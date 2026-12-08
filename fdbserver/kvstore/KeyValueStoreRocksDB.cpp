@@ -52,6 +52,7 @@
 #include "fdbserver/CoroFlow.h"
 #include "fdbserver/core/FDBRocksDBVersion.h"
 #include "RocksDBLogForwarder.h"
+#include "s3fs.h"
 #include "flow/ActorCollection.h"
 #include "flow/flow.h"
 #include "flow/IThreadPool.h"
@@ -63,6 +64,7 @@
 #include <tuple>
 #include <vector>
 #include <fstream>
+#include <thread>
 
 #endif // WITH_ROCKSDB
 
@@ -108,6 +110,12 @@ public:
 	rocksdb::Options getOptions() const { return rocksdb::Options(this->dbOptions, this->cfOptions); }
 	rocksdb::ReadOptions getReadOptions() { return this->readOptions; }
 	rocksdb::FlushOptions getFlushOptions() { return this->flushOptions; }
+	void useS3Env(rocksdb::Env* env, const std::string& localWalDir) {
+		dbOptions.env = env;
+		dbOptions.wal_dir = localWalDir;
+		dbOptions.use_direct_reads = false;
+		dbOptions.use_direct_io_for_flush_and_compaction = false;
+	}
 	double getLastFlushTime() const { return this->lastFlushTime_; }
 	void setLastFlushTime(double lastFlushTime) { this->lastFlushTime_ = lastFlushTime; }
 
@@ -1273,6 +1281,10 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 
 		void init() override {}
 
+		// S3 mode: the TLog is the log, so there is no WAL and a commit is durable only once its memtable is flushed to S3.
+		bool s3Mode = false;
+		double lastS3Flush = 0;
+
 		struct IngestSSTFilesAction : TypedAction<Writer, IngestSSTFilesAction> {
 			explicit IngestSSTFilesAction(std::shared_ptr<BulkLoadFileSetKeyMap> localFileSets)
 			  : localFileSets(localFileSets) {}
@@ -1543,7 +1555,21 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 
 			rocksdb::WriteOptions options;
 			options.sync = !SERVER_KNOBS->ROCKSDB_UNSAFE_AUTO_FSYNC;
+			if (s3Mode) {
+				options.disableWAL = true;
+				options.sync = false;
+			}
 			rocksdb::Status s = db->Write(options, a.batchToCommit.get());
+			if (s.ok() && s3Mode) {
+				double wait = lastS3Flush + SERVER_KNOBS->ROCKSDB_S3_FLUSH_INTERVAL - timer_monotonic();
+				if (wait > 0) {
+					std::this_thread::sleep_for(std::chrono::duration<double>(wait));
+				}
+				rocksdb::FlushOptions flushOptions;
+				flushOptions.wait = true;
+				s = db->Flush(flushOptions, cf);
+				lastS3Flush = timer_monotonic();
+			}
 			readIterPool->update();
 
 			if (!s.ok()) {
@@ -1985,8 +2011,8 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 		}
 	};
 
-	explicit RocksDBKeyValueStore(const std::string& path, UID id)
-	  : id(id), sharedState(std::make_shared<SharedRocksDBState>(id)), path(path),
+	explicit RocksDBKeyValueStore(const std::string& path, UID id, bool s3Mode = false)
+	  : id(id), sharedState(std::make_shared<SharedRocksDBState>(id)), path(path), dbPath(path), s3Mode(s3Mode),
 	    perfContextMetrics(new PerfContextMetrics()),
 	    readIterPool(new ReadIteratorPool(id, db, defaultFdbCF, sharedState)),
 	    readSemaphore(SERVER_KNOBS->ROCKSDB_READ_QUEUE_SOFT_MAX),
@@ -2006,6 +2032,23 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 	                                                           0,
 	                                                           10000)) {
 		eventListener = std::make_shared<RocksDBEventListener>(sharedState);
+		if (s3Mode) {
+			ASSERT(!g_network->isSimulated());
+			platform::createDirectory(path);
+			platform::createDirectory(path + "/wal");
+			const char* endpoint = getenv("S3_ENDPOINT");
+			s3Client = std::make_shared<S3Client>(endpoint ? endpoint : "http://127.0.0.1:8099", "b");
+			s3fs = std::make_shared<S3FS>(s3Client,
+			                              path + "/s3cache",
+			                              ReadMode::Ranged,
+			                              256 << 10,
+			                              SERVER_KNOBS->ROCKSDB_S3_CHUNK_CACHE_BYTES,
+			                              32);
+			s3Env = rocksdb::NewCompositeEnv(s3fs);
+			dbPath = std::string(S3FS::kMount) + SERVER_KNOBS->ROCKSDB_S3_PREFIX + path.substr(path.find_last_of('/') + 1);
+			sharedState->useS3Env(s3Env.get(), path + "/wal");
+			TraceEvent("RocksDBS3Open", id).detail("LocalPath", path).detail("S3Path", dbPath);
+		}
 		// In simluation, run the reader/writer threads as Coro threads (i.e. in the network thread. The storage engine
 		// is still multi-threaded as background compaction threads are still present. Reads/writes to disk will also
 		// block the network thread in a way that would be unacceptable in production but is a necessary evil here. When
@@ -2035,17 +2078,18 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 
 		// the writer uses SERVER_KNOBS->ROCKSDB_READ_PARALLELISM as its threadIndex
 		// threadIndex is used for metricPromiseStreams and perfContextMetrics
-		writeThread->addThread(new Writer(db,
-		                                  defaultFdbCF,
-		                                  id,
-		                                  this->sharedState,
-		                                  readIterPool,
-		                                  perfContextMetrics,
-		                                  SERVER_KNOBS->ROCKSDB_READ_PARALLELISM,
-		                                  SERVER_KNOBS->ROCKSDB_HISTOGRAMS_SAMPLE_RATE > 0
-		                                      ? metricPromiseStreams[SERVER_KNOBS->ROCKSDB_READ_PARALLELISM].get()
-		                                      : nullptr),
-		                       "fdb-rocksdb-wr");
+		auto writer = new Writer(db,
+		                         defaultFdbCF,
+		                         id,
+		                         this->sharedState,
+		                         readIterPool,
+		                         perfContextMetrics,
+		                         SERVER_KNOBS->ROCKSDB_READ_PARALLELISM,
+		                         SERVER_KNOBS->ROCKSDB_HISTOGRAMS_SAMPLE_RATE > 0
+		                             ? metricPromiseStreams[SERVER_KNOBS->ROCKSDB_READ_PARALLELISM].get()
+		                             : nullptr);
+		writer->s3Mode = s3Mode;
+		writeThread->addThread(writer, "fdb-rocksdb-wr");
 		TraceEvent("RocksDBReadThreads", id)
 		    .detail("KnobRocksDBReadParallelism", SERVER_KNOBS->ROCKSDB_READ_PARALLELISM);
 		for (unsigned i = 0; i < SERVER_KNOBS->ROCKSDB_READ_PARALLELISM; ++i) {
@@ -2161,7 +2205,7 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 
 		co_await self->readThreads->stop();
 		self->readIterPool.reset();
-		auto a = new Writer::CloseAction(self->path, deleteOnClose);
+		auto a = new Writer::CloseAction(self->dbPath, deleteOnClose);
 		auto f = a->done.getFuture();
 		self->writeThread->post(a);
 		co_await f;
@@ -2179,7 +2223,9 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 
 	void close() override { doClose(Uncancellable(), this, false); }
 
-	KeyValueStoreType getType() const override { return KeyValueStoreType(KeyValueStoreType::SSD_ROCKSDB_V1); }
+	KeyValueStoreType getType() const override {
+		return KeyValueStoreType(s3Mode ? KeyValueStoreType::SSD_ROCKSDB_S3 : KeyValueStoreType::SSD_ROCKSDB_V1);
+	}
 	bool supportsSstIngestion() const override { return true; }
 
 	Future<Void> init() override {
@@ -2187,7 +2233,7 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 			return openFuture;
 		}
 		auto a = std::make_unique<Writer::OpenAction>(
-		    path, metrics, &readSemaphore, &fetchSemaphore, errorListener, eventListener, counters);
+		    dbPath, metrics, &readSemaphore, &fetchSemaphore, errorListener, eventListener, counters);
 		openFuture = a->done.getFuture();
 		writeThread->post(a.release());
 		return openFuture;
@@ -2564,6 +2610,11 @@ struct RocksDBKeyValueStore : IKeyValueStore {
 	std::shared_ptr<SharedRocksDBState> sharedState;
 	std::shared_ptr<PerfContextMetrics> perfContextMetrics;
 	std::string path;
+	std::string dbPath; // where RocksDB opens the DB: path, or an S3 key prefix in S3 mode
+	bool s3Mode;
+	std::shared_ptr<S3Client> s3Client;
+	std::shared_ptr<S3FS> s3fs;
+	std::unique_ptr<rocksdb::Env> s3Env;
 	rocksdb::ColumnFamilyHandle* defaultFdbCF = nullptr;
 	UID id;
 	Reference<IThreadPool> writeThread;
@@ -2785,7 +2836,7 @@ IKeyValueStore* keyValueStoreRocksDB(std::string const& path,
                                      CheckChecksums checkChecksums,
                                      CheckIntegrity checkIntegrity) {
 #ifdef WITH_ROCKSDB
-	return new RocksDBKeyValueStore(path, logID);
+	return new RocksDBKeyValueStore(path, logID, storeType == KeyValueStoreType::SSD_ROCKSDB_S3);
 #else
 	TraceEvent(SevError, "RocksDBEngineInitFailure", logID).detail("Reason", "Built without RocksDB");
 	ASSERT(false);

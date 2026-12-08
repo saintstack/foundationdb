@@ -223,6 +223,8 @@ std::string KeyValueStoreType::getStoreTypeStr(const StoreType& storeType) {
 		return "ssd-rocksdb-v1";
 	case SSD_SHARDED_ROCKSDB:
 		return "ssd-sharded-rocksdb";
+	case SSD_ROCKSDB_S3:
+		return "ssd-rocksdb-s3";
 	case MEMORY:
 		return "memory";
 	case MEMORY_RADIXTREE:
@@ -242,6 +244,7 @@ KeyValueStoreType KeyValueStoreType::fromString(const std::string& str) {
 		                                              { "ssd-redwood-1", SSD_REDWOOD_V1 },
 		                                              { "ssd-rocksdb-v1", SSD_ROCKSDB_V1 },
 		                                              { "ssd-sharded-rocksdb", SSD_SHARDED_ROCKSDB },
+		                                              { "ssd-rocksdb-s3", SSD_ROCKSDB_S3 },
 		                                              { "memory", MEMORY },
 		                                              { "memory-radixtree", MEMORY_RADIXTREE },
 		                                              { "none", NONE } };

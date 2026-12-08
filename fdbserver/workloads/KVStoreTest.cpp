@@ -384,6 +384,8 @@ Future<Void> testKVStore(KVStoreTestWorkload* workload) {
 		test.store = keyValueStoreRedwoodV1(fn, id);
 	} else if (workload->storeType == KeyValueStoreType::SSD_ROCKSDB_V1) {
 		test.store = keyValueStoreRocksDB(fn, id, KeyValueStoreType::SSD_ROCKSDB_V1);
+	} else if (workload->storeType == KeyValueStoreType::SSD_ROCKSDB_S3) {
+		test.store = keyValueStoreRocksDB(fn, id, KeyValueStoreType::SSD_ROCKSDB_S3);
 	} else if (workload->storeType == KeyValueStoreType::SSD_SHARDED_ROCKSDB) {
 		test.store = keyValueStoreRocksDB(
 		    fn, id, KeyValueStoreType::SSD_SHARDED_ROCKSDB); // TODO: to replace the KVS in the future

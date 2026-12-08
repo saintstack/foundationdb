@@ -661,6 +661,10 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( ROCKSDB_BLOOM_BITS_PER_KEY,                             10 );
 	init( ROCKSDB_BLOOM_WHOLE_KEY_FILTERING,                   false );
 	init( ROCKSDB_MAX_AUTO_READAHEAD_SIZE,                     65536 );
+	// ssd-rocksdb-s3 only: seconds between memtable flushes to S3; a commit returns only once its data is flushed.
+	init( ROCKSDB_S3_FLUSH_INTERVAL,                            30.0 );
+	init( ROCKSDB_S3_PREFIX,                          "rocksdb-s3/" ); // Key prefix in $S3_BUCKET; the store's directory name is appended.
+	init( ROCKSDB_S3_CHUNK_CACHE_BYTES,                256LL << 20 );
 	// If rocksdb block cache size is 0, the default 8MB is used.
 	int64_t blockCacheSize = isSimulated ? 1LL * 1024 * 1024 * 1024 : 4LL * 1024 * 1024 * 1024 /* 4GB */;
 	init( ROCKSDB_BLOCK_CACHE_SIZE,                   blockCacheSize ); /* Datablocks cache + Index&filter blocks cache */

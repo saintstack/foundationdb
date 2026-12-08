@@ -998,6 +998,7 @@ struct KeyValueStoreType {
 		SSD_ROCKSDB_V1 = 5,
 		SSD_SHARDED_ROCKSDB = 6,
 		NONE = 7,
+		SSD_ROCKSDB_S3 = 8,
 		END
 	};
 
