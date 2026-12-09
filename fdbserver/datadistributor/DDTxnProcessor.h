@@ -41,6 +41,18 @@ struct ServerWorkerInfos {
 };
 
 // The DataDistributor uses this interface to interact with the data plane and run database transactions.
+// A request that the storage side tell the DD once, and only once, when the range grows past maxBytes. The generation
+// names the registration, so that dropping a replaced registration cannot remove a newer one for the same range.
+struct SizeWatch {
+	KeyRange range;
+	int64_t generation;
+	int64_t maxBytes;
+};
+struct SizeWatchNotice {
+	KeyRange range;
+	int64_t generation;
+};
+
 class IDDTxnProcessor : public ReferenceCounted<IDDTxnProcessor> {
 public:
 	struct SourceServers {
@@ -148,6 +160,14 @@ public:
 	// could not be read this time.
 	virtual Future<std::vector<Optional<StorageMetrics>>> getStorageMetricsBatch(std::vector<KeyRange> const& ranges,
 	                                                                             int shardLimit) const = 0;
+
+	// Size watches (DD_TRACKER_URGENT_WATCH). A watch that is registered on a range already past its maximum is
+	// answered at once. When the stream to the storage side breaks it forgets every watch and the epoch changes.
+	virtual bool supportsSizeWatches() const { return false; }
+	virtual void addSizeWatches(std::vector<SizeWatch> const& watches) {}
+	virtual void dropSizeWatches(std::vector<std::pair<KeyRange, int64_t>> const& rangesAndGenerations) {}
+	virtual FutureStream<SizeWatchNotice> sizeWatchNotices() { return FutureStream<SizeWatchNotice>(); }
+	virtual Reference<AsyncVar<int>> sizeWatchEpoch() { return Reference<AsyncVar<int>>(); }
 
 	virtual Future<Standalone<VectorRef<KeyRef>>> splitStorageMetrics(
 	    KeyRange const& keys,

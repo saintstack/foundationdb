@@ -44,6 +44,7 @@ struct ShardTrackedData {
 	Future<Void> trackBytes;
 	Future<Void> trackUsableRegion;
 	Reference<AsyncVar<Optional<ShardMetrics>>> stats;
+	int64_t watchGeneration = 0; // the size watch registered for this shard, 0 if none
 };
 
 #endif // FDBSERVER_CORE_SHARDMETRICS_H

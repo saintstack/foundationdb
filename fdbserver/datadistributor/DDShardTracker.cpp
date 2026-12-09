@@ -1012,8 +1012,53 @@ bool usesMetricsTable() {
 	       !(SERVER_KNOBS->SHARD_ENCODE_LOCATION_METADATA && SERVER_KNOBS->ENABLE_DD_PHYSICAL_SHARD);
 }
 
+// The storage side pushes a shard that grows past its maximum size, instead of the DD finding out at the next sweep.
+bool usesUrgentWatch(DataDistributionTracker* self) {
+	return usesMetricsTable() && SERVER_KNOBS->DD_TRACKER_URGENT_WATCH && self->db->supportsSizeWatches();
+}
+
+// Registers a watch for the shard `keys` at its split threshold if it has a size under it and no watch.
+void queueSizeWatch(DataDistributionTracker* self, KeyRangeRef keys) {
+	if (!self->sizeWatchesActive) {
+		return;
+	}
+	auto it = self->shards->rangeContaining(keys.begin);
+	if (it.range() != keys) {
+		return;
+	}
+	ShardTrackedData& data = it.value();
+	if (!data.stats.isValid() || !data.stats->get().present() || data.watchGeneration != 0) {
+		return;
+	}
+	const int64_t maxBytes = getShardSizeBounds(keys, self->maxShardSize->get().get()).max.bytes;
+	if (data.stats->get().get().metrics.bytes > maxBytes) {
+		return; // the split path owns it; a watch would answer at once, again and again
+	}
+	data.watchGeneration = self->nextSizeWatchGeneration++;
+	self->sizeWatchesToAdd.push_back(SizeWatch{ KeyRange(keys), data.watchGeneration, maxBytes });
+	self->sizeWatchWork.trigger();
+}
+
+// The shards in `keys` are about to be replaced: their registrations are dropped by generation.
+void dropSizeWatchesIn(DataDistributionTracker* self, KeyRangeRef keys) {
+	if (!self->sizeWatchesActive) {
+		return;
+	}
+	bool any = false;
+	for (auto it : self->shards->intersectingRanges(keys)) {
+		if (it.value().watchGeneration != 0) {
+			self->sizeWatchesToDrop.emplace_back(KeyRange(it.range()), it.value().watchGeneration);
+			any = true;
+		}
+	}
+	if (any) {
+		self->sizeWatchWork.trigger();
+	}
+}
+
 // Starts the split/merge evaluator of the shard `keys` if it has none and its size could now need one.
 void startEvaluatorIfNeeded(DataDistributionTracker* self, KeyRangeRef keys) {
+	queueSizeWatch(self, keys);
 	auto it = self->shards->rangeContaining(keys.begin);
 	if (it.range() != keys) {
 		return;
@@ -1059,6 +1104,100 @@ void applySweptMetrics(DataDistributionTracker* self, KeyRangeRef keys, StorageM
 		self->readHotShard.send(keys);
 	}
 	startEvaluatorIfNeeded(self, keys);
+}
+
+// Sends the registrations and drops as they come up, in batches.
+Future<Void> sizeWatchFlusher(DataDistributionTracker* self) {
+	while (true) {
+		co_await self->sizeWatchWork.onTrigger();
+		co_await yield(TaskPriority::DataDistribution);
+		std::vector<SizeWatch> adds = std::move(self->sizeWatchesToAdd);
+		std::vector<std::pair<KeyRange, int64_t>> drops = std::move(self->sizeWatchesToDrop);
+		self->sizeWatchesToAdd.clear();
+		self->sizeWatchesToDrop.clear();
+		const size_t batch = SERVER_KNOBS->DD_TRACKER_SWEEP_BATCH;
+		for (size_t i = 0; i < adds.size(); i += batch) {
+			self->db->addSizeWatches(
+			    std::vector<SizeWatch>(adds.begin() + i, adds.begin() + std::min(adds.size(), i + batch)));
+		}
+		for (size_t i = 0; i < drops.size(); i += batch) {
+			self->db->dropSizeWatches(std::vector<std::pair<KeyRange, int64_t>>(
+			    drops.begin() + i, drops.begin() + std::min(drops.size(), i + batch)));
+		}
+	}
+}
+
+// A notice names the registration it answers, so a notice for a replaced shard or an older registration is ignored.
+// The watch is spent once it has answered; reading the shard re-registers it unless it is over its maximum.
+Future<Void> sizeWatchNoticeReader(DataDistributionTracker* self) {
+	FutureStream<SizeWatchNotice> notices = self->db->sizeWatchNotices();
+	while (true) {
+		std::vector<KeyRange> batch;
+		auto take = [&](SizeWatchNotice const& notice) {
+			auto it = self->shards->rangeContaining(notice.range.begin);
+			if (it.range() == notice.range && it.value().watchGeneration == notice.generation) {
+				it.value().watchGeneration = 0;
+				batch.push_back(notice.range);
+			}
+		};
+		take(co_await notices);
+		while (notices.isReady() && batch.size() < SERVER_KNOBS->DD_TRACKER_SWEEP_BATCH) {
+			take(notices.pop());
+		}
+		if (batch.empty()) {
+			continue;
+		}
+		std::vector<Optional<StorageMetrics>> results =
+		    co_await self->db->getStorageMetricsBatch(batch, CLIENT_KNOBS->STORAGE_METRICS_SHARD_LIMIT);
+		for (size_t i = 0; i < batch.size(); i++) {
+			if (results[i].present()) {
+				applySweptMetrics(self, batch[i], results[i].get());
+			} else {
+				queueSizeWatch(self, batch[i]);
+			}
+		}
+	}
+}
+
+// Registers every shard that has a size and no watch, forgetting first the registrations older than `resetBelow`
+// (the storage side lost them when its stream broke).
+Future<Void> registerAllSizeWatches(DataDistributionTracker* self, int64_t resetBelow) {
+	Key cursor = allKeys.begin;
+	while (cursor < allKeys.end) {
+		for (int n = 0; n < SERVER_KNOBS->DD_TRACKER_SWEEP_BATCH && cursor < allKeys.end; n++) {
+			auto it = self->shards->rangeContaining(cursor);
+			if (it.value().watchGeneration != 0 && it.value().watchGeneration < resetBelow) {
+				it.value().watchGeneration = 0;
+			}
+			queueSizeWatch(self, it.range());
+			cursor = it.range().end;
+		}
+		co_await yield(TaskPriority::DataDistribution);
+	}
+}
+
+Future<Void> sizeWatchManager(DataDistributionTracker* self) {
+	co_await yieldedFuture(self->readyToStart.getFuture());
+	while (!self->maxShardSize->get().present()) {
+		co_await self->maxShardSize->onChange();
+	}
+	Reference<AsyncVar<int>> epoch = self->db->sizeWatchEpoch();
+	int seenEpoch = epoch->get();
+	self->sizeWatchesActive = true;
+	self->actors.add(sizeWatchFlusher(self));
+	self->actors.add(sizeWatchNoticeReader(self));
+	co_await registerAllSizeWatches(self, 0);
+	while (true) {
+		co_await epoch->onChange();
+		if (epoch->get() == seenEpoch) {
+			continue;
+		}
+		seenEpoch = epoch->get();
+		const int64_t resetBelow = self->nextSizeWatchGeneration;
+		std::erase_if(self->sizeWatchesToAdd, [&](SizeWatch const& w) { return w.generation < resetBelow; });
+		self->sizeWatchesToDrop.clear();
+		co_await registerAllSizeWatches(self, resetBelow);
+	}
 }
 
 // Sizes the shards created after the tracker is ready as soon as they exist. The sweep reaches them only on its next
@@ -1153,6 +1292,7 @@ void restartShardTrackers(DataDistributionTracker* self,
                           KeyRangeRef keys,
                           Optional<ShardMetrics> startingMetrics,
                           bool whenDDInit) {
+	dropSizeWatchesIn(self, keys);
 	auto ranges = self->shards->getAffectedRangesAfterInsertion(keys, ShardTrackedData());
 	for (int i = 0; i < ranges.size(); i++) {
 		if (!ranges[i].value.stats.isValid() && ranges[i].begin != keys.begin) {
@@ -1554,6 +1694,9 @@ struct DataDistributionTrackerImpl {
 			if (usesMetricsTable()) {
 				self->actors.add(metricsSweep(self));
 				self->actors.add(sizeNewShards(self));
+				if (usesUrgentWatch(self)) {
+					self->actors.add(sizeWatchManager(self));
+				}
 			}
 			co_await trackInitialShards(self, initData);
 			if (*self->trackerCancelled) {

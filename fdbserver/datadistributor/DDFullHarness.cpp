@@ -237,6 +237,9 @@ struct Placement {
 		ASSERT(it != bounds.end() && *it == r.end);
 		return { first, static_cast<int>(it - bounds.begin()) };
 	}
+	int64_t baseBytes(int shard) const {
+		return smallPeriod > 0 && shard % smallPeriod < smallRun ? smallBytes : shardBytes;
+	}
 	int64_t bytesIn(int first, int last) const {
 		int64_t bytes = static_cast<int64_t>(last - first) * shardBytes;
 		if (smallPeriod > 0) {
@@ -246,8 +249,59 @@ struct Placement {
 				}
 			}
 		}
+		for (auto it = bytesOverride.lower_bound(first); it != bytesOverride.end() && it->first < last; ++it) {
+			bytes += it->second - baseBytes(it->first);
+		}
 		return bytes;
 	}
+
+	// A fake storage side for the size watches: it holds them, pushes a notice once when a watched range passes its
+	// maximum (at once, if it already has), and forgets them all when the stream breaks.
+	std::map<int, int64_t> bytesOverride; // shards whose size a test has set
+	std::map<std::tuple<Key, Key, int64_t>, int64_t> watches; // (begin, end, generation) -> maximum
+	PromiseStream<SizeWatchNotice> notices;
+	Reference<AsyncVar<int>> watchEpoch = makeReference<AsyncVar<int>>(0);
+	int64_t watchesAdded = 0, watchesDropped = 0, noticesPushed = 0, addCalls = 0, dropCalls = 0;
+	mutable int64_t batchRanges = 0;
+
+	void addWatches(std::vector<SizeWatch> const& added) {
+		addCalls++;
+		for (auto const& w : added) {
+			watchesAdded++;
+			auto [first, last] = shardsIn(w.range);
+			if (bytesIn(first, last) > w.maxBytes) {
+				noticesPushed++;
+				notices.send(SizeWatchNotice{ w.range, w.generation });
+			} else {
+				watches[std::make_tuple(Key(w.range.begin), Key(w.range.end), w.generation)] = w.maxBytes;
+			}
+		}
+	}
+	void dropWatches(std::vector<std::pair<KeyRange, int64_t>> const& dropped) {
+		dropCalls++;
+		for (auto const& d : dropped) {
+			watchesDropped += watches.erase(std::make_tuple(Key(d.first.begin), Key(d.first.end), d.second));
+		}
+	}
+	void setShardBytes(int shard, int64_t bytes) {
+		bytesOverride[shard] = bytes;
+		for (auto it = watches.begin(); it != watches.end();) {
+			const auto& [begin, end, generation] = it->first;
+			if (begin <= bounds[shard] && bounds[shard] < end) {
+				auto [first, last] = shardsIn(KeyRangeRef(begin, end));
+				if (bytesIn(first, last) > it->second) {
+					noticesPushed++;
+					notices.send(SizeWatchNotice{ KeyRange(KeyRangeRef(begin, end)), generation });
+					it = watches.erase(it);
+					continue;
+				}
+			}
+			++it;
+		}
+	}
+	// The storage side loses its watches at once; the DD finds out later.
+	void forgetWatches() { watches.clear(); }
+	void announceBreak() { watchEpoch->set(watchEpoch->get() + 1); }
 	int shardsOn(UID server) const {
 		int n = 0;
 		for (auto const& team : owners) {
@@ -323,11 +377,20 @@ public:
 		}
 		return Never();
 	}
+	bool supportsSizeWatches() const override { return true; }
+	void addSizeWatches(std::vector<SizeWatch> const& watches) override { placement->addWatches(watches); }
+	void dropSizeWatches(std::vector<std::pair<KeyRange, int64_t>> const& dropped) override {
+		placement->dropWatches(dropped);
+	}
+	FutureStream<SizeWatchNotice> sizeWatchNotices() override { return placement->notices.getFuture(); }
+	Reference<AsyncVar<int>> sizeWatchEpoch() override { return placement->watchEpoch; }
+
 	Future<std::vector<Optional<StorageMetrics>>> getStorageMetricsBatch(std::vector<KeyRange> const& ranges,
 	                                                                     int) const override {
 		std::vector<Optional<StorageMetrics>> results;
 		results.reserve(ranges.size());
 		placement->batchReads++;
+		placement->batchRanges += ranges.size();
 		for (auto const& range : ranges) {
 			StorageMetrics m;
 			auto [first, last] = placement->shardsIn(range);
@@ -1811,6 +1874,241 @@ TEST_CASE("/DataDistribution/FullHarness/SweepSizesNewShardsAtOnce") {
 	knobs->DD_TRACK_METRICS_TABLE = savedTable;
 	knobs->ENABLE_DD_PHYSICAL_SHARD = savedPhysical;
 	knobs->DD_TRACKER_SWEEP_INTERVAL = savedInterval;
+}
+
+// The shard tracker alone over `numShards` shards on one team, sized by the fake storage side of PlacementTxn.
+struct TrackerAlone {
+	Placement placement;
+	Reference<PlacementTxn> txn;
+	Reference<ShardsAffectedByTeamFailure> shardsAffected = makeReference<ShardsAffectedByTeamFailure>();
+	PromiseStream<RelocateShard> relocations;
+	FutureStream<RelocateShard> relocationsIn = relocations.getFuture();
+	PromiseStream<GetMetricsRequest> shardMetrics;
+	PromiseStream<GetTopKMetricsRequest> topKMetrics;
+	PromiseStream<Promise<int64_t>> averageShardBytes;
+	PromiseStream<GetMetricsListRequest> shardMetricsList;
+	PromiseStream<RebalanceStorageQueueRequest> triggerStorageQueueRebalance;
+	PromiseStream<BulkLoadShardRequest> triggerShardBulkLoading;
+	Promise<Void> trackerReady;
+	KeyRangeMap<ShardTrackedData> trackedShards;
+	bool trackerCancelled = false;
+	Reference<AsyncVar<bool>> zeroHealthyTeams = makeReference<AsyncVar<bool>>(false);
+	Reference<IDDShardTracker> tracker;
+	Future<Void> running;
+	int numShards;
+
+	explicit TrackerAlone(int numShards) : numShards(numShards) {
+		placement.shardBytes = untouchedShardBytes(numShards);
+		placement.bounds.push_back(allKeys.begin);
+		for (int i = 1; i < numShards; i++) {
+			placement.bounds.push_back(Key(format("k%08d", i)));
+		}
+		placement.bounds.push_back(allKeys.end);
+		const std::vector<UID> team = { UID(1, 0), UID(2, 0), UID(3, 0) };
+		for (int i = 0; i < numShards; i++) {
+			placement.owners.push_back(team);
+		}
+		const UID ddId(3, 3);
+		Database database = DatabaseContext::create(
+		    makeReference<AsyncVar<ClientDBInfo>>(), Never(), LocalityData(), EnableLocalityLoadBalance::False);
+		txn = makeReference<PlacementTxn>(database, &placement);
+		Reference<InitialDataDistribution> init = makeReference<InitialDataDistribution>();
+		init->mode = 1;
+		for (int i = 0; i < numShards; i++) {
+			DDShardInfo info(placement.bounds[i]);
+			info.primarySrc = team;
+			init->shards.push_back(info);
+			shardsAffected->defineShard(placement.range(i));
+			shardsAffected->moveShard(placement.range(i), { ShardsAffectedByTeamFailure::Team(team, true) });
+			shardsAffected->finishMove(placement.range(i));
+		}
+		init->shards.push_back(DDShardInfo(allKeys.end));
+		init->primaryTeams.insert(team);
+		tracker = makeDDShardTracker(
+		    DataDistributionTrackerInitParams{ .db = txn,
+		                                       .distributorId = ddId,
+		                                       .readyToStart = trackerReady,
+		                                       .output = relocations,
+		                                       .shardsAffectedByTeamFailure = shardsAffected,
+		                                       .physicalShardCollection = makeReference<PhysicalShardCollection>(txn),
+		                                       .bulkLoadTaskCollection = makeReference<BulkLoadTaskCollection>(ddId),
+		                                       .anyZeroHealthyTeams = zeroHealthyTeams,
+		                                       .shards = &trackedShards,
+		                                       .trackerCancelled = &trackerCancelled,
+		                                       .usableRegions = 1,
+		                                       .shardEncodeLocationMetadata = false });
+		running = tracker->run(init,
+		                       shardMetrics.getFuture(),
+		                       topKMetrics.getFuture(),
+		                       shardMetricsList.getFuture(),
+		                       averageShardBytes.getFuture(),
+		                       triggerStorageQueueRebalance.getFuture(),
+		                       triggerShardBulkLoading.getFuture());
+	}
+	bool sized(int shard) {
+		auto const& stats = trackedShards[placement.bounds[shard]].stats;
+		return stats.isValid() && stats->get().present();
+	}
+	int64_t sizeOf(int shard) { return trackedShards[placement.bounds[shard]].stats->get().get().metrics.bytes; }
+	int sizedShards() {
+		int n = 0;
+		for (int i = 0; i < numShards; i++) {
+			n += sized(i);
+		}
+		return n;
+	}
+	int watchesOn(int shard) {
+		int n = 0;
+		for (auto const& w : placement.watches) {
+			n += std::get<0>(w.first) == placement.bounds[shard];
+		}
+		return n;
+	}
+	Future<Void> stop() {
+		trackerCancelled = true;
+		running.cancel();
+		return delay(2.0);
+	}
+};
+
+// The storage side pushes a shard that grows past its maximum size: with the sweep not due for 1000 s, the tracker
+// still sees the growth within a second, registrations survive a broken stream (a shard that grew while unwatched is
+// answered at registration), and a replaced shard is watched once, under its new registration.
+TEST_CASE("/DataDistribution/FullHarness/SizeWatchStream") {
+	auto* knobs = const_cast<ServerKnobs*>(SERVER_KNOBS);
+	const bool savedTable = knobs->DD_TRACK_METRICS_TABLE, savedUrgent = knobs->DD_TRACKER_URGENT_WATCH;
+	const bool savedPhysical = knobs->ENABLE_DD_PHYSICAL_SHARD;
+	const double savedInterval = knobs->DD_TRACKER_SWEEP_INTERVAL;
+	knobs->DD_TRACK_METRICS_TABLE = true;
+	knobs->DD_TRACKER_URGENT_WATCH = true;
+	knobs->ENABLE_DD_PHYSICAL_SHARD = false;
+	knobs->DD_TRACKER_SWEEP_INTERVAL = 1000.0;
+
+	const int numShards = 50;
+	TrackerAlone f(numShards);
+	co_await delay(30.0);
+	ASSERT_EQ(f.sizedShards(), numShards);
+	ASSERT_EQ(static_cast<int>(f.placement.watches.size()), numShards);
+	const int64_t grown = 3 * f.placement.shardBytes;
+
+	f.placement.setShardBytes(7, grown);
+	co_await delay(1.0);
+	ASSERT_EQ(f.sizeOf(7), grown);
+	ASSERT_EQ(static_cast<int>(f.placement.watches.size()), numShards - 1); // over its maximum: not watched again
+
+	f.placement.forgetWatches();
+	f.placement.setShardBytes(11, grown); // grows while no watch exists, before the DD has noticed
+	co_await delay(1.0);
+	ASSERT_EQ(static_cast<int>(f.placement.watches.size()), 0);
+	f.placement.announceBreak();
+	co_await delay(10.0);
+	ASSERT_EQ(f.sizeOf(11), grown);
+	ASSERT_EQ(static_cast<int>(f.placement.watches.size()), numShards - 2);
+
+	const int64_t dropsBefore = f.placement.watchesDropped;
+	f.shardsAffected->restartShardTracker.send(f.placement.range(5));
+	co_await delay(3.0);
+	ASSERT_EQ(f.watchesOn(5), 1);
+	ASSERT_EQ(f.placement.watchesDropped, dropsBefore + 1);
+	ASSERT_EQ(static_cast<int>(f.placement.watches.size()), numShards - 2);
+
+	co_await f.stop();
+	knobs->DD_TRACK_METRICS_TABLE = savedTable;
+	knobs->DD_TRACKER_URGENT_WATCH = savedUrgent;
+	knobs->ENABLE_DD_PHYSICAL_SHARD = savedPhysical;
+	knobs->DD_TRACKER_SWEEP_INTERVAL = savedInterval;
+}
+
+// How long it takes the tracker to see a shard grow, and what it costs in requests, with the sweep alone and with the
+// watch stream plus a slow sweep. DD_FULL_HARNESS_WATCH_SHARDS sets the number of shards (default 2000).
+Future<Void> measureGrowthDetection(int numShards, bool stream, double sweepInterval) {
+	auto* knobs = const_cast<ServerKnobs*>(SERVER_KNOBS);
+	const bool savedTable = knobs->DD_TRACK_METRICS_TABLE, savedUrgent = knobs->DD_TRACKER_URGENT_WATCH;
+	const bool savedPhysical = knobs->ENABLE_DD_PHYSICAL_SHARD;
+	const double savedInterval = knobs->DD_TRACKER_SWEEP_INTERVAL;
+	knobs->DD_TRACK_METRICS_TABLE = true;
+	knobs->DD_TRACKER_URGENT_WATCH = stream;
+	knobs->ENABLE_DD_PHYSICAL_SHARD = false;
+	knobs->DD_TRACKER_SWEEP_INTERVAL = sweepInterval;
+
+	TrackerAlone f(numShards);
+	const double started = now();
+	while (f.sizedShards() < numShards && now() - started < 3600.0) {
+		co_await delay(5.0);
+	}
+	ASSERT_EQ(f.sizedShards(), numShards);
+	co_await delay(60.0); // registrations settle
+	const double windowStart = now();
+	const int64_t reads0 = f.placement.batchReads, ranges0 = f.placement.batchRanges, adds0 = f.placement.addCalls;
+	const int64_t notices0 = f.placement.noticesPushed;
+
+	const int growths = 40;
+	const int64_t grown = 3 * f.placement.shardBytes;
+	std::map<int, double> grewAt;
+	std::vector<double> latencies;
+	for (int g = 0; g < growths; g++) {
+		int shard = deterministicRandom()->randomInt(0, numShards);
+		while (grewAt.contains(shard)) {
+			shard = deterministicRandom()->randomInt(0, numShards);
+		}
+		grewAt[shard] = now();
+		f.placement.setShardBytes(shard, grown);
+		const double until = now() + 3.0;
+		while (now() < until) {
+			co_await delay(0.05);
+			for (auto it = grewAt.begin(); it != grewAt.end();) {
+				if (f.sizeOf(it->first) == grown) {
+					latencies.push_back(now() - it->second);
+					it = grewAt.erase(it);
+				} else {
+					++it;
+				}
+			}
+		}
+	}
+	// The ones the sweep had not reached yet.
+	const double waitUntil = now() + 2.0 * (numShards / std::max(1, SERVER_KNOBS->DD_TRACKER_SWEEP_BATCH) + 2) *
+	                                     std::max(1.0, sweepInterval);
+	while (!grewAt.empty() && now() < waitUntil) {
+		co_await delay(0.5);
+		for (auto it = grewAt.begin(); it != grewAt.end();) {
+			if (f.sizeOf(it->first) == grown) {
+				latencies.push_back(now() - it->second);
+				it = grewAt.erase(it);
+			} else {
+				++it;
+			}
+		}
+	}
+	const double windowSeconds = now() - windowStart;
+	std::sort(latencies.begin(), latencies.end());
+	auto pct = [&](double p) {
+		return latencies.empty() ? -1.0 : latencies[std::min(latencies.size() - 1, size_t(p * latencies.size()))];
+	};
+	std::cout << (stream ? "stream" : "sweep ") << " shards=" << numShards << " sweepInterval=" << sweepInterval
+	          << ": seen " << latencies.size() << "/" << growths << " latency p50=" << pct(0.5) << " p99=" << pct(0.99)
+	          << " max=" << pct(1.0) << " s; in " << windowSeconds << " s: metric read calls "
+	          << (f.placement.batchReads - reads0) << ", ranges read " << (f.placement.batchRanges - ranges0)
+	          << ", watch add calls " << (f.placement.addCalls - adds0) << ", notices "
+	          << (f.placement.noticesPushed - notices0) << std::endl;
+	if (stream) {
+		ASSERT_EQ(latencies.size(), static_cast<size_t>(growths));
+		ASSERT_LT(pct(1.0), 3.0);
+	}
+	co_await f.stop();
+	knobs->DD_TRACK_METRICS_TABLE = savedTable;
+	knobs->DD_TRACKER_URGENT_WATCH = savedUrgent;
+	knobs->ENABLE_DD_PHYSICAL_SHARD = savedPhysical;
+	knobs->DD_TRACKER_SWEEP_INTERVAL = savedInterval;
+}
+
+TEST_CASE("/DataDistribution/FullHarness/SizeWatchLatency") {
+	const int numShards = getenv("DD_FULL_HARNESS_WATCH_SHARDS") ? atoi(getenv("DD_FULL_HARNESS_WATCH_SHARDS")) : 2000;
+	if (getenv("DD_FULL_HARNESS_WATCH_SHARDS")) {
+		const_cast<FlowKnobs*>(FLOW_KNOBS)->MAX_TRACE_LINES = 100000000;
+	}
+	co_await measureGrowthDetection(numShards, /*stream=*/false, /*sweepInterval=*/1.0);
+	co_await measureGrowthDetection(numShards, /*stream=*/true, /*sweepInterval=*/30.0);
 }
 
 // The same at the sizes of DrainAtScale (same switches), plus DD_FULL_HARNESS_RESTARTS (default 1). Prints the time to

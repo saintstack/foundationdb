@@ -104,6 +104,13 @@ public:
 	    usableRegionNewShards; // shards started after the tracker is ready, for the usable region sweep
 	PromiseStream<KeyRange> newShardsToSize; // the same shards, for DD_TRACK_METRICS_TABLE to size at once
 
+	// DD_TRACKER_URGENT_WATCH: registrations and drops waiting to be sent to the storage side
+	bool sizeWatchesActive = false;
+	int64_t nextSizeWatchGeneration = 1;
+	std::vector<SizeWatch> sizeWatchesToAdd;
+	std::vector<std::pair<KeyRange, int64_t>> sizeWatchesToDrop;
+	AsyncTrigger sizeWatchWork;
+
 	// The reference to trackerCancelled must be extracted by actors,
 	// because by the time (trackerCancelled == true) this memory cannot
 	// be accessed
