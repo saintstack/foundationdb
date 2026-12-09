@@ -1061,6 +1061,27 @@ void applySweptMetrics(DataDistributionTracker* self, KeyRangeRef keys, StorageM
 	startEvaluatorIfNeeded(self, keys);
 }
 
+// Sizes the shards created after the tracker is ready as soon as they exist. The sweep reaches them only on its next
+// pass, and the relocation queue waits for a shard's size before it moves it, so every split would wait for a pass.
+Future<Void> sizeNewShards(DataDistributionTracker* self) {
+	FutureStream<KeyRange> created = self->newShardsToSize.getFuture();
+	while (true) {
+		std::vector<KeyRange> batch;
+		batch.push_back(co_await created);
+		co_await yield(TaskPriority::DataDistribution); // the other pieces of the same split arrive in this tick
+		while (created.isReady() && batch.size() < SERVER_KNOBS->DD_TRACKER_SWEEP_BATCH) {
+			batch.push_back(created.pop());
+		}
+		std::vector<Optional<StorageMetrics>> results =
+		    co_await self->db->getStorageMetricsBatch(batch, CLIENT_KNOBS->STORAGE_METRICS_SHARD_LIMIT);
+		for (size_t i = 0; i < batch.size(); i++) {
+			if (results[i].present()) {
+				applySweptMetrics(self, batch[i], results[i].get());
+			}
+		}
+	}
+}
+
 // The sizes of every shard from one actor: requests the shards in key order, DD_TRACKER_SWEEP_BATCH at a time,
 // back to back until each has a size and then one request every DD_TRACKER_SWEEP_INTERVAL. A size change is acted on
 // when the sweep next reaches the shard, instead of when a long-poll to a storage server returns.
@@ -1160,6 +1181,9 @@ void restartShardTrackers(DataDistributionTracker* self,
 		if (usesMetricsTable()) {
 			self->shards->insert(ranges[i], data);
 			startEvaluatorIfNeeded(self, ranges[i]);
+			if (!startingMetrics.present() && self->readyToStart.isSet()) {
+				self->newShardsToSize.send(ranges[i]);
+			}
 			if (self->shardEncodeLocationMetadata && SERVER_KNOBS->DD_SHARD_USABLE_REGION_CHECK_RATE > 0 &&
 			    self->usableRegions != -1) {
 				ShardTrackedData& inserted = self->shards->rangeContaining(ranges[i].begin).value();
@@ -1529,6 +1553,7 @@ struct DataDistributionTrackerImpl {
 		try {
 			if (usesMetricsTable()) {
 				self->actors.add(metricsSweep(self));
+				self->actors.add(sizeNewShards(self));
 			}
 			co_await trackInitialShards(self, initData);
 			if (*self->trackerCancelled) {

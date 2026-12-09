@@ -1706,6 +1706,113 @@ TEST_CASE("/DataDistribution/FullHarness/SweepUnreadableShards") {
 	knobs->ENABLE_DD_PHYSICAL_SHARD = savedPhysical;
 }
 
+// A shard created after the tracker is ready, as by a split, is sized at once and not when the sweep next comes round
+// to it (the relocation queue waits for that size before it moves the shard).
+TEST_CASE("/DataDistribution/FullHarness/SweepSizesNewShardsAtOnce") {
+	const int numShards = 20;
+	auto* knobs = const_cast<ServerKnobs*>(SERVER_KNOBS);
+	const bool savedTable = knobs->DD_TRACK_METRICS_TABLE;
+	const bool savedPhysical = knobs->ENABLE_DD_PHYSICAL_SHARD;
+	const double savedInterval = knobs->DD_TRACKER_SWEEP_INTERVAL;
+	knobs->DD_TRACKER_SWEEP_INTERVAL = 1000.0;
+	knobs->DD_TRACK_METRICS_TABLE = true;
+	knobs->ENABLE_DD_PHYSICAL_SHARD = false;
+
+	Placement placement;
+	placement.shardBytes = untouchedShardBytes(numShards);
+	placement.bounds.push_back(allKeys.begin);
+	for (int i = 1; i < numShards; i++) {
+		placement.bounds.push_back(Key(format("k%08d", i)));
+	}
+	placement.bounds.push_back(allKeys.end);
+	const std::vector<UID> team = { UID(1, 0), UID(2, 0), UID(3, 0) };
+	for (int i = 0; i < numShards; i++) {
+		placement.owners.push_back(team);
+	}
+
+	const UID ddId(3, 3);
+	Database database = DatabaseContext::create(
+	    makeReference<AsyncVar<ClientDBInfo>>(), Never(), LocalityData(), EnableLocalityLoadBalance::False);
+	auto txn = makeReference<PlacementTxn>(database, &placement);
+	Reference<InitialDataDistribution> init = makeReference<InitialDataDistribution>();
+	init->mode = 1;
+	auto shardsAffected = makeReference<ShardsAffectedByTeamFailure>();
+	for (int i = 0; i < numShards; i++) {
+		DDShardInfo info(placement.bounds[i]);
+		info.primarySrc = team;
+		init->shards.push_back(info);
+		shardsAffected->defineShard(placement.range(i));
+		shardsAffected->moveShard(placement.range(i), { ShardsAffectedByTeamFailure::Team(team, true) });
+		shardsAffected->finishMove(placement.range(i));
+	}
+	init->shards.push_back(DDShardInfo(allKeys.end));
+	init->primaryTeams.insert(team);
+
+	PromiseStream<RelocateShard> relocations;
+	FutureStream<RelocateShard> relocationsIn = relocations.getFuture();
+	PromiseStream<GetMetricsRequest> shardMetrics;
+	PromiseStream<GetTopKMetricsRequest> topKMetrics;
+	PromiseStream<Promise<int64_t>> averageShardBytes;
+	PromiseStream<GetMetricsListRequest> shardMetricsList;
+	PromiseStream<RebalanceStorageQueueRequest> triggerStorageQueueRebalance;
+	PromiseStream<BulkLoadShardRequest> triggerShardBulkLoading;
+	Promise<Void> trackerReady;
+	KeyRangeMap<ShardTrackedData> trackedShards;
+	bool trackerCancelled = false;
+	auto zeroHealthyTeams = makeReference<AsyncVar<bool>>(false);
+	Reference<IDDShardTracker> tracker = makeDDShardTracker(
+	    DataDistributionTrackerInitParams{ .db = txn,
+	                                       .distributorId = ddId,
+	                                       .readyToStart = trackerReady,
+	                                       .output = relocations,
+	                                       .shardsAffectedByTeamFailure = shardsAffected,
+	                                       .physicalShardCollection = makeReference<PhysicalShardCollection>(txn),
+	                                       .bulkLoadTaskCollection = makeReference<BulkLoadTaskCollection>(ddId),
+	                                       .anyZeroHealthyTeams = zeroHealthyTeams,
+	                                       .shards = &trackedShards,
+	                                       .trackerCancelled = &trackerCancelled,
+	                                       .usableRegions = 1,
+	                                       .shardEncodeLocationMetadata = false });
+	Future<Void> running = tracker->run(init,
+	                                    shardMetrics.getFuture(),
+	                                    topKMetrics.getFuture(),
+	                                    shardMetricsList.getFuture(),
+	                                    averageShardBytes.getFuture(),
+	                                    triggerStorageQueueRebalance.getFuture(),
+	                                    triggerShardBulkLoading.getFuture());
+
+	auto sized = [&](int shard) {
+		auto const& stats = trackedShards[placement.bounds[shard]].stats;
+		return stats.isValid() && stats->get().present();
+	};
+	auto sizedShards = [&]() {
+		int n = 0;
+		for (int i = 0; i < numShards; i++) {
+			n += sized(i);
+		}
+		return n;
+	};
+
+	co_await delay(30.0);
+	ASSERT_EQ(sizedShards(), numShards);
+
+	// Replace a shard's tracking as a split does, with the sweep not due for 1000 s.
+	const int created = 7;
+	trackedShards[placement.bounds[created]].stats->set(Optional<ShardMetrics>());
+	shardsAffected->restartShardTracker.send(placement.range(created));
+	co_await delay(1.0);
+	ASSERT(sized(created));
+	ASSERT_EQ(trackedShards[placement.bounds[created]].stats->get().get().metrics.bytes, placement.shardBytes);
+	ASSERT(!relocationsIn.isReady());
+
+	trackerCancelled = true;
+	running.cancel();
+	co_await delay(2.0);
+	knobs->DD_TRACK_METRICS_TABLE = savedTable;
+	knobs->ENABLE_DD_PHYSICAL_SHARD = savedPhysical;
+	knobs->DD_TRACKER_SWEEP_INTERVAL = savedInterval;
+}
+
 // The same at the sizes of DrainAtScale (same switches), plus DD_FULL_HARNESS_RESTARTS (default 1). Prints the time to
 // the first completed move after each restart and the resident memory around it.
 TEST_CASE("/DataDistribution/FullHarness/RestartMidDrainAtScale") {
