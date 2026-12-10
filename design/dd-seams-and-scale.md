@@ -195,7 +195,7 @@ matrix and on a non-production cluster with the measurements below holding; othe
 
 Table mode traces `ShardSizesMissing` (shards without a size, the first of them and the retry delay) when a pass leaves shards unsized;
 startup keeps the existing `TrackInitialShardsMetricsComplete` and `DDInitDone`. No new metric is required to run the knobs off. A
-`MovingData` report of finish-lock occupancy was tried and reverted; a read-only typed view of DD state is separate work.
+`MovingData` report of finish-lock occupancy was tried and reverted. `ddstate` (`DDStateView`) is a read-only typed view of the DD state in the system keyspace (shards, servers, exclusions, data moves, conditions such as an under-replicated shard or a move without a record, and exclusion progress counted in shards); it takes no lock and writes nothing, and the restart workload uses it to check progress.
 
 ## Rollout/Migration Considerations
 
