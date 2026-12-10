@@ -1,7 +1,7 @@
 # Data Distribution as a reconciler
 
-Status: direction, for discussion. Nothing in this document is built except the pieces listed under "What exists today". It is not
-agreed scope. Claims are tagged `(code)` for what the source says, `(measured)` for what a run showed (with its limits), `(inferred)`
+Status: direction, for discussion. The reconciler itself is not built. What exists (a read-only state view, interfaces in front of the DD's
+components, a scale harness, and six small TLA+ models of today's mechanisms) is listed under "What exists today". It is not agreed scope. Claims are tagged `(code)` for what the source says, `(measured)` for what a run showed (with its limits), `(inferred)`
 for reasoning no run has checked, and `(proposed)` for design that does not exist yet.
 
 This document is the long-term direction. The first steps toward it (interfaces in front of the DD's components, knobs for alternative
@@ -62,8 +62,10 @@ Each requirement is written so that "does the system meet it" has an answer.
 9. **Incremental and reversible.** Each stage is behind a knob that defaults off, and runs beside the existing implementation before it
    replaces it, per priority class, repair first.
 
-Not requirements, listed so that nobody assumes them: elastic per-shard replication driven by load; per-replica hot and cold flags;
-mixed full and object-store replicas. The design must be able to express them as policy; it commits to none of them.
+Out of scope here, listed so that nobody assumes them: elastic per-shard replication driven by load (more replicas for hot ranges, fewer
+for idle ones); a hot or cold flag on each replica of a range; and a team that mixes full replicas with an object-store replica. The
+design must keep each of them expressible as a policy (see "Policy"), without changing the model; it schedules and specifies none of
+them.
 
 ## Design Overview
 
@@ -138,6 +140,63 @@ cannot oscillate or be gamed; that choice is an open question.
 Health derives conditions from teams and servers. Placement computes the desired team per range and emits moves ranked by risk,
 durability first. The move executor runs each move as a state machine whose every step is an idempotent fenced transaction.
 Split/Merge acts on shard metrics. Balance consumes budgets. Exclusion reports progress and a completion proof. Wiggle rotates servers.
+
+### Policy
+
+Today the DD decides a range's replica set inside its actors. The reconciler separates two questions: *what should a range's replica set
+be* (a policy) and *how to get there safely* (the core). A policy only proposes; the core validates the proposal and performs it with
+the operations above.
+
+**What exists.** FoundationDB already has a replication policy language (`One`, `Across`, `And`; `design/replication-policy.md`). It
+says which sets of servers are acceptable, by locality, and is selected cluster-wide through the redundancy mode. It does not say how
+many replicas one range gets, of what kind, or in what role. The per-range policy below works inside that constraint: a replica set
+must satisfy the cluster's replication policy, and a per-range policy chooses among the sets that do. `(code)` for the existing
+language; `(proposed)` for everything else in this section.
+
+**Interface (proposed).**
+
+- Input: the range (its bounds, size, write bandwidth and read heat), its observed replica set (servers, kinds, roles, health) and a
+  read-only view of the cluster (servers, localities, budgets in use).
+- Output: the desired replica set: how many replicas of each kind, any roles (for example hot or cold), servers that must be kept, and a
+  reason.
+- A policy is a pure function: no I/O, deterministic for its inputs, cheap enough to evaluate for the ranges whose inputs changed, never
+  for all 1.4M ranges on every tick.
+
+**What the core enforces, and a policy cannot change.**
+
+- Validity: the desired set satisfies the cluster replication policy and a configured durability floor (the number of full replicas
+  that must hold the latest data).
+- The invariants I1 to I3: a change is made only through the operations in the catalogue, a replacement is durable before the replica it
+  replaces is removed, and every move has one owner.
+- Budgets and rate: a minimum interval between changes to one range and a limit on churn across the cluster, so that a noisy signal
+  cannot cause a storm.
+- A proposal that is invalid or unsafe is not acted on; the range gets a Blocked condition naming the policy and the reason, so a bad
+  policy is visible and does not take the DD down with it.
+
+**Composition.** A range has a base policy and may have overrides. The base policy reproduces today's behaviour (the replica count of
+the configured redundancy mode), so that with no overrides nothing changes. Several policies are merged by a fixed rule: the larger
+count and the stricter floor win, locality constraints intersect, and contradictory roles are an error condition, not a tie-break.
+Overrides are stored with the range's desired state in the system keyspace. Policies are compiled in and selected by configuration;
+loading code at runtime is not proposed.
+
+**Why this fits the verification.** The TLA+ specification treats the policy as a nondeterministic choice among valid proposals. If the
+invariants hold for every such choice, they hold for any policy that meets the contract, and a new policy needs no new safety argument.
+It does need its own argument for stability: that its output does not oscillate for steady inputs and does not fight another policy.
+That argument is policy-specific, and is the part of a new policy that can be wrong.
+
+**Worked examples.** None of these is requested; they show what a policy supplies and what lies outside the DD.
+
+| Feature | A policy supplies | Also needed, outside the policy | First thing to establish |
+|---|---|---|---|
+| Elastic replication | A replica count per range as a function of load, with hysteresis and a rate limit | Per-range load signals at 1.4M shards (through the metrics stream or sweep); acceptance of a varying replica count per range by the commit proxies and the log system (unverified); the shard-encoded location format disables per-range large teams today | Measure per-range skew; show the count does not oscillate under a steady load |
+| Hot or cold replica | Which replicas of a range are hot | A per-replica attribute stored with the replica list and sent to clients; client load balancing that prefers hot replicas and falls back to cold; changing the flag is a new operation (no data moves) with its own invariant | Show that reads on the hot replicas do not overload them; specify the flag operation first |
+| Mixed full and object-store replicas | The kind of each replica slot | An object-store storage engine; the log pop gating it needs; a move executor that fetches from the object store; invariant I1 restated per kind (how many full replicas must hold the latest data, and what an object-store replica counts for) | Settle the restated I1 and the pop gating before any policy |
+
+**Limits.** A policy cannot add an operation. A feature that needs one (the hot or cold flag change above) first enters the catalogue
+and the specification. Pluggable policy makes these features cheap to add on the DD side; it does not make the storage engine, the log
+system or the client any easier to change.
+
+**First policy.** The base policy, with a check in shadow mode that it proposes exactly what today's DD decides.
 
 ### Partitioning
 
