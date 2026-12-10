@@ -478,6 +478,17 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( DD_SHARD_SIZE_GRANULARITY,                         5000000 );
 	init( DD_SHARD_SIZE_GRANULARITY_SIM,                      500000 ); if( randomize && buggify() ) DD_SHARD_SIZE_GRANULARITY_SIM = 0;
 	init( DD_MOVE_KEYS_PARALLELISM,                               15 ); if( randomize && buggify() ) DD_MOVE_KEYS_PARALLELISM = 1;
+	init( DD_TEST_FINISH_COMMIT_DELAY,                           0.0 );
+	init( DD_TEST_MAX_INFLIGHT,                                    0 );
+	init( DD_HOLD_BUSYNESS_UNTIL_COMPLETE,                     false );
+	init( DD_MAX_FETCHED_UNFINISHED,                               0 );
+	init( DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS,           false );
+	init( DD_ADOPT_RESTORED_MOVES_INTO_QUEUE,                  false );
+	init( DD_RELOCATION_QUEUE_IMPLEMENTATION,                      0 );
+	init( DD_SIMPLE_QUEUE_PRIORITY_TIERS,                       true );
+	init( DD_PRIORITY_ORDERED_FINISH_LOCK,                     false );
+	init( DD_SIMPLE_QUEUE_URGENT_FINISH_SLOTS,                     0 );
+	init( DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING,               false );
 	init( DD_FETCH_SOURCE_PARALLELISM,                          1000 ); if( randomize && buggify() ) DD_FETCH_SOURCE_PARALLELISM = 1;
 	init( DD_MERGE_LIMIT,                                       2000 ); if( randomize && buggify() ) DD_MERGE_LIMIT = 2;
 	init( DD_SHARD_METRICS_TIMEOUT,                             60.0 ); if( randomize && buggify() ) DD_SHARD_METRICS_TIMEOUT = 0.1;

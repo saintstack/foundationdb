@@ -1,0 +1,26 @@
+# Restarts the data distributor while it has persisted data moves (it is draining an excluded server), then checks
+# that the server finishes excluding and no persisted move is left behind.
+#
+# Many small shards are needed for the excluded server to produce several concurrent moves. Data moves are only
+# persisted with shard-encoded location metadata. The sharded RocksDB engine is excluded as in DDPipelineSaturation:
+# it cannot absorb the shard count. A spare machine keeps excluding one server from exhausting a replicated team.
+[configuration]
+storageEngineExcludeTypes = [5]
+extraMachineCountDC = 1
+
+[[knobs]]
+shard_encode_location_metadata = true
+min_shard_bytes = 10000
+shard_bytes_per_sqrt_bytes = 0
+
+[[test]]
+testTitle = 'DDRestartMoves'
+
+    [[test.workload]]
+    testName = 'Cycle'
+    transactionsPerSecond = 5000.0
+    nodeCount = 60000
+    testDuration = 30.0
+
+    [[test.workload]]
+    testName = 'DDRestartMoves'

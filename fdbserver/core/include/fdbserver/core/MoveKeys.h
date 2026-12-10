@@ -109,6 +109,8 @@ struct MoveKeysParams {
 	UID relocationIntervalId;
 	const DDEnabledState* ddEnabledState = nullptr;
 	CancelConflictingDataMoves cancelConflictingDataMoves = CancelConflictingDataMoves::False;
+	// Order in which this move is admitted to the finish stage; higher goes first, 0 for all means arrival order.
+	int finishPriority = 0;
 
 	Optional<BulkLoadTaskState> bulkLoadTaskState;
 
