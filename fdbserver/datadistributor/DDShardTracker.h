@@ -100,6 +100,9 @@ public:
 
 	// Read hot detection
 	PromiseStream<KeyRange> readHotShard;
+	PromiseStream<KeyRange>
+	    usableRegionNewShards; // shards started after the tracker is ready, for the usable region sweep
+	PromiseStream<KeyRange> newShardsToSize; // the same shards, for DD_TRACK_METRICS_TABLE to size at once
 
 	// The reference to trackerCancelled must be extracted by actors,
 	// because by the time (trackerCancelled == true) this memory cannot

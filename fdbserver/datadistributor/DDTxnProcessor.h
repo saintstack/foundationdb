@@ -144,6 +144,11 @@ public:
 	                                                                            int shardLimit,
 	                                                                            int expectedShardCount) const = 0;
 
+	// The current metrics of each range, without waiting for a bound to be crossed; empty for a range whose metrics
+	// could not be read this time.
+	virtual Future<std::vector<Optional<StorageMetrics>>> getStorageMetricsBatch(std::vector<KeyRange> const& ranges,
+	                                                                             int shardLimit) const = 0;
+
 	virtual Future<Standalone<VectorRef<KeyRef>>> splitStorageMetrics(
 	    KeyRange const& keys,
 	    StorageMetrics const& limit,
@@ -230,6 +235,9 @@ public:
 	                                                                    StorageMetrics const& permittedError,
 	                                                                    int shardLimit,
 	                                                                    int expectedShardCount) const override;
+
+	Future<std::vector<Optional<StorageMetrics>>> getStorageMetricsBatch(std::vector<KeyRange> const& ranges,
+	                                                                     int shardLimit) const override;
 
 	Future<Standalone<VectorRef<KeyRef>>> splitStorageMetrics(KeyRange const& keys,
 	                                                          StorageMetrics const& limit,
