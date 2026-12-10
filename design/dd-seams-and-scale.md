@@ -126,14 +126,16 @@ slot per move and does not preempt overlapping in-flight work), it is selected o
 delete it or grow it into a replacement once a replacement is wanted. Its tuning knobs are `DD_SIMPLE_QUEUE_PRIORITY_TIERS`,
 `DD_SIMPLE_QUEUE_URGENT_FINISH_SLOTS` and `DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING`. `(code)`
 
-### Other tracker knobs
+### Other tracker knob, and two that were dropped
 
-Three smaller tracker knobs sit beside the table mode, each off by default: `DD_LAZY_SHARD_TRACKER` defers a shard's split/merge evaluator
-until its size could need one; `DD_RELEASE_INIT_DATA` frees the initial-data snapshot once the DD has started;
-`DD_USABLE_REGION_SWEEP` replaces one usable-region check actor per shard with one actor. In the harness they save about 976 bytes per
-shard, about 220-240 bytes per shard and 520-729 bytes per shard (with the shard-encoded location format on), respectively; in the real DD
-at 68.5k shards the first two are not distinguishable from the default (the second knob's expected saving is below the run-to-run noise).
-`(measured)`
+`DD_USABLE_REGION_SWEEP` (off by default) replaces one usable-region check actor per shard with one actor. In the harness it saves about
+520-729 bytes per shard with the shard-encoded location format on `(measured, harness only)`.
+
+Two further knobs were tried and are not proposed. `DD_LAZY_SHARD_TRACKER` deferred a shard's split/merge evaluator until its size could
+need one, and `DD_RELEASE_INIT_DATA` freed the initial-data snapshot after startup. The harness predicted about 976 and about 230 bytes per
+shard, but in the real DD at about 68.5k shards neither was distinguishable from the default (run-to-run noise was about 45 MiB), and the
+heap profile bounds the evaluator's share at about 3.5 MiB at 8.8k shards. They were removed so that there is no knob without a
+demonstrated effect `(measured, one run per arm)`.
 
 ### Test-only knobs
 
@@ -150,7 +152,6 @@ matrix and on a non-production cluster with the measurements below holding; othe
 | `DD_TRACK_METRICS_TABLE` (+ `DD_TRACKER_SWEEP_BATCH`, `DD_TRACKER_SWEEP_INTERVAL`) | off | Real DD, one pod, ~68.5k shards, one run per arm: 636 MiB against 1,053 MiB at the first sample after load (-40%); a heap profile attributes the difference to the per-shard long-poll call chain. Simulation matrix clean (66 of 66). | Promote after a run at the target shard count and a batched RPC; or remove. |
 | `DD_HOLD_BUSYNESS_UNTIL_COMPLETE`, `DD_MAX_FETCHED_UNFINISHED` | off / 0 | Queue harness and simulation only. | Needs a non-production drain with a slow finish before promotion. |
 | `DD_RELOCATION_QUEUE_IMPLEMENTATION` (+ `DD_SIMPLE_QUEUE_*`) | 0 | Harness comparison only. | Delete, or grow into a replacement when one is wanted. |
-| `DD_LAZY_SHARD_TRACKER`, `DD_RELEASE_INIT_DATA` | off | Harness savings of ~976 and ~230 bytes per shard; not distinguishable from the default in the real DD (noise ~45 MiB at 68.5k shards). | Delete unless a run at the target shard count shows a saving. |
 | `DD_USABLE_REGION_SWEEP` | off | Harness only: 520-729 bytes per shard with the shard-encoded format on. | Promote with the table mode or delete. |
 | `DD_ADOPT_RESTORED_MOVES_INTO_QUEUE` | off | Harness: without it 8 of 20,000 restored moves were dropped on a restart. `DDRestartMoves` simulation workload. | Promote after a non-production restart-during-drain run. |
 | `DD_PRIORITY_ORDERED_FINISH_LOCK` | off | Harness: urgent mean latency 1,498-2,905 s with FIFO against 43.9 s ordered, in a model of 10,000 rebalance moves and 200 urgent ones. | Same. |
@@ -208,7 +209,6 @@ the order in the lifecycle table, one knob at a time, each after a non-productio
 | Result | Value | Limits |
 |---|---|---|
 | Real DD memory, default vs table | 1,053 vs 636 MiB at ~68.5k shards (first sample after load); 1,123 vs 864 at the last sample | One run per arm; one storage server; two default runs differ by 44 MiB |
-| Lazy tracker, release of init data | Not distinguishable from default in the real DD | Same noise; the harness predicted ~64 MiB and ~16 MiB; the heap profile bounds the lazy saving at ~3.5 MiB at 8.8k shards |
 | Where the table saves memory | ~3.9 KB per shard in the long-poll call chain's coroutine frames and request state, of ~5.5-7 KB per shard | Heap profile at 8.8k shards, one run per arm |
 | Table drain speed | Not established | Early runs on another machine suggested slower; with new-shard sizing, ranges overlap the default's |
 
