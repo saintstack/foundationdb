@@ -120,6 +120,22 @@ public:
 
 	virtual Future<Void> moveKeys(const MoveKeysParams& params) = 0;
 
+	// Cancels a data move: clears its destination assignment and its dataMove metadata.
+	virtual Future<Void> cleanUpDataMove(
+	    UID dataMoveId,
+	    MoveKeysLock lock,
+	    FlowLock* cleanUpDataMoveParallelismLock,
+	    KeyRange range,
+	    const DDEnabledState* ddEnabledState,
+	    Optional<PromiseStream<Future<Void>>> addCleanUpDataMoveActor = Optional<PromiseStream<Future<Void>>>()) {
+		return ::cleanUpDataMove(context(),
+		                         dataMoveId,
+		                         lock,
+		                         cleanUpDataMoveParallelismLock,
+		                         range,
+		                         ddEnabledState,
+		                         addCleanUpDataMoveActor);
+	}
 	// metrics.second is the number of key-ranges (i.e., shards) in the 'keys' key-range
 	virtual Future<std::pair<Optional<StorageMetrics>, int>> waitStorageMetrics(KeyRange const& keys,
 	                                                                            StorageMetrics const& min,
