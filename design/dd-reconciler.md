@@ -179,6 +179,30 @@ count and the stricter floor win, locality constraints intersect, and contradict
 Overrides are stored with the range's desired state in the system keyspace. Policies are compiled in and selected by configuration;
 loading code at runtime is not proposed.
 
+**Signals and state.** A policy that reacts to load needs data about each range, and the design keeps two kinds apart.
+
+- *Signals* are observed and soft: size, write and read rates, read operations, and how long a range has been above or below a
+  threshold. The shard tracker already holds the first four per shard in memory (`ShardMetrics`: bytes, write and read bandwidth, read
+  operations), plus the time a shard became low-bandwidth, which is the hysteresis state merging uses; the storage servers compute the
+  rates from their own sampling; and the DD already has a read-hot detector `(code)`. Signals live in the per-shard row of the
+  table-mode tracker, which is the policy's input, and are never persisted. They are lost on restart and rebuilt by the sweep, which
+  takes about 275 s per pass at 275k shards at the sweep's default rate `(inferred from its batch size and interval)`. Until a range has
+  a fresh value the policy proposes no change for it, the same rule as for sizes: an unknown signal is never replaced by a guess.
+- *Decisions* are desired state: "this range wants four replicas", "replica B is cold". They are persisted in the system keyspace,
+  sparsely: only for ranges where a policy overrides the base, so that a restart does not flap replica counts. Temperature itself is not
+  persisted: writing a status for every shard is the cost this design rejects, and the value would be stale on read.
+
+What this adds to the design:
+
+- Hysteresis needs a small amount of state per range, such as the time a threshold was first crossed. It is soft, so a policy must be
+  conservative after a start: no scale-down for a configured interval, and no change where the signal is not yet known.
+- Memory at scale: the whole DD measured about 8.5 KB per shard in table mode on one real run `(measured, one run, ~68.5k shards)`, so
+  every field added to the row costs that multiplied by 1.4M. Fields should be a few bytes, and smoothed (for example an exponentially
+  weighted rate) so that a policy sees a stable value.
+- Delivery: slow signals arrive through the sweep. An urgent threshold (a range passing its maximum size, or becoming read-hot) needs a
+  push from the storage server; that path is prototyped against fake storage servers and is not built against real ones.
+- Who computes what: the storage servers already sample rates; the DD must not recompute them from raw traffic.
+
 **Why this fits the verification.** The TLA+ specification treats the policy as a nondeterministic choice among valid proposals. If the
 invariants hold for every such choice, they hold for any policy that meets the contract, and a new policy needs no new safety argument.
 It does need its own argument for stability: that its output does not oscillate for steady inputs and does not fight another policy.
