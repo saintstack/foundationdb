@@ -378,6 +378,11 @@ public:
 	                                         // moves (0: share one lock)
 	bool DD_SIMPLE_QUEUE_CAP_COUNTS_ALL_MOVING; // simple queue only: DD_MAX_FETCHED_UNFINISHED counts every launched,
 	                                            // unfinished move
+	bool DD_TRACK_METRICS_TABLE; // track shard sizes from one sweep over a table instead of two actors per shard
+	int DD_TRACKER_SWEEP_BATCH; // shards queried per request by the sweep
+	double DD_TRACKER_SWEEP_INTERVAL; // seconds between sweep requests once every shard has a size
+	bool DD_USABLE_REGION_SWEEP; // check shards for a team in every usable region from one actor, not one actor per
+	                             // shard
 	int DD_FETCH_SOURCE_PARALLELISM;
 	int DD_MERGE_LIMIT;
 	double DD_SHARD_METRICS_TIMEOUT;

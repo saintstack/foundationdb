@@ -1423,6 +1423,37 @@ Future<std::pair<Optional<StorageMetrics>, int>> DDTxnProcessor::waitStorageMetr
 	return cx->waitStorageMetrics(keys, min, max, permittedError, shardLimit, expectedShardCount);
 }
 
+// One request per range, run in chunks. A request for each range is what the sweep replaces the long-poll with until
+// the storage servers answer for many ranges at once.
+static Future<std::vector<Optional<StorageMetrics>>> getStorageMetricsBatchImpl(Database cx,
+                                                                                std::vector<KeyRange> ranges,
+                                                                                int shardLimit) {
+	std::vector<Optional<StorageMetrics>> results(ranges.size());
+	const int chunk = 100;
+	for (size_t begin = 0; begin < ranges.size(); begin += chunk) {
+		const size_t end = std::min(ranges.size(), begin + chunk);
+		std::vector<Future<ErrorOr<StorageMetrics>>> pending;
+		for (size_t i = begin; i < end; i++) {
+			pending.push_back(errorOr(cx->getStorageMetrics(ranges[i], shardLimit)));
+		}
+		for (size_t i = begin; i < end; i++) {
+			ErrorOr<StorageMetrics> r = co_await pending[i - begin];
+			if (r.present()) {
+				results[i] = r.get();
+			} else if (r.getError().code() == error_code_actor_cancelled) {
+				throw r.getError();
+			}
+		}
+	}
+	co_return results;
+}
+
+Future<std::vector<Optional<StorageMetrics>>> DDTxnProcessor::getStorageMetricsBatch(
+    std::vector<KeyRange> const& ranges,
+    int shardLimit) const {
+	return getStorageMetricsBatchImpl(cx, ranges, shardLimit);
+}
+
 Future<Standalone<VectorRef<KeyRef>>> DDTxnProcessor::splitStorageMetrics(const KeyRange& keys,
                                                                           const StorageMetrics& limit,
                                                                           const StorageMetrics& estimated,

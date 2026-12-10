@@ -6751,12 +6751,23 @@ public:
 		int maxTeams = SERVER_KNOBS->MAX_TEAMS_PER_SERVER * processSize;
 		std::unique_ptr<DDTeamCollection> collection = testTeamCollection(3, policy, processSize);
 
-		int result = collection->addTeamsBestOf(200, desiredTeams, maxTeams);
+		// A call picks random candidates and gives up after a bounded number of attempts that all duplicate an existing
+		// team, so one call can stop short of the last few teams. Repeating the call until it adds nothing finds
+		// them all.
+		int result = 0;
+		for (int call = 0; call < 50; call++) {
+			const int added = collection->addTeamsBestOf(200, desiredTeams, maxTeams);
+			if (added == 0) {
+				break;
+			}
+			result += added;
+		}
 
 		// The maximum number of available server teams without considering zone locality is 120
 		// The maximum number of available server teams with zone locality constraint is 120 - 40, because
 		// the 40 (5*4*2) server teams whose servers come from the same zone are invalid.
-		ASSERT(result == 80);
+		ASSERT_EQ(result, 80);
+		ASSERT_EQ(collection->teams.size(), 80);
 	}
 
 	static void AddAllTeams_withLimit() {

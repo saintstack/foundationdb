@@ -822,4 +822,13 @@ private:
 #pragma endregion
 #endif
 
+// The distributor's startup resume of shards and persisted data moves over `initData`: the same code dataDistribution()
+// runs, on a distributor stripped down to what the resume reads. It defines every shard in `shardsAffected` and
+// writes the relocations it schedules to `relocations`.
+Future<Void> resumeRelocationsOverInitialData(Reference<InitialDataDistribution> initData,
+                                              Reference<ShardsAffectedByTeamFailure> shardsAffected,
+                                              PromiseStream<RelocateShard> relocations,
+                                              DatabaseConfiguration const& configuration,
+                                              bool shardEncodeLocationMetadata);
+
 #endif

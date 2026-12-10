@@ -785,6 +785,7 @@ public:
 
 	static Future<Void> removeDataMoveTombstoneBackground(Reference<DataDistributor> self) {
 		static auto* counters = makeCounters("/dd/removeDataMoveTombstone");
+		const std::vector<UID> tombstones = self->initData->toCleanDataMoveTombstone;
 		UID currentID;
 		try {
 			Database cx = openDBOnServer(self->dbInfo, TaskPriority::DefaultEndpoint, LockAware::True);
@@ -795,7 +796,7 @@ public:
 				try {
 					tr.setOption(FDBTransactionOptions::ACCESS_SYSTEM_KEYS);
 					tr.setOption(FDBTransactionOptions::PRIORITY_SYSTEM_IMMEDIATE);
-					for (UID& dataMoveID : self->initData->toCleanDataMoveTombstone) {
+					for (const UID& dataMoveID : tombstones) {
 						currentID = dataMoveID;
 						tr.clear(dataMoveKeyFor(currentID));
 						TraceEvent(SevDebug, "RemoveDataMoveTombstone", self->ddId).detail("DataMoveID", currentID);
@@ -3220,6 +3221,25 @@ void addDataDistributionActors(Reference<DataDistributor> self, std::vector<Futu
 }
 
 // Runs the data distribution algorithm for FDB, including the DD Queue, DD tracker, and DD team collection
+Future<Void> resumeRelocationsOverInitialData(Reference<InitialDataDistribution> initData,
+                                              Reference<ShardsAffectedByTeamFailure> shardsAffected,
+                                              PromiseStream<RelocateShard> relocations,
+                                              DatabaseConfiguration const& configuration,
+                                              bool shardEncodeLocationMetadata) {
+	Reference<DDSharedContext> context(new DDSharedContext(UID()));
+	context->configuration = configuration;
+	context->ddEnabledState->setShardEncodeLocationMetadata(shardEncodeLocationMetadata);
+	Reference<AsyncVar<ServerDBInfo> const> dbInfo = makeReference<AsyncVar<ServerDBInfo>>();
+	Reference<DataDistributor> self(new DataDistributor(dbInfo, UID(), context, ""));
+	self->initData = initData;
+	self->shardsAffectedByTeamFailure = shardsAffected;
+	self->relocationProducer = relocations;
+	if (SERVER_KNOBS->SHARD_ENCODE_LOCATION_METADATA && SERVER_KNOBS->ENABLE_DD_PHYSICAL_SHARD) {
+		self->physicalShardCollection = makeReference<PhysicalShardCollection>();
+	}
+	co_await self->resumeRelocations();
+}
+
 Future<Void> dataDistribution(Reference<DataDistributor> self,
                               PromiseStream<GetMetricsListRequest> getShardMetricsList) {
 	Database cx = openDBOnServer(self->dbInfo, TaskPriority::DataDistributionLaunch, LockAware::True);

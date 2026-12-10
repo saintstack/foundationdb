@@ -281,6 +281,10 @@ public:
 	                                                                    int) const override {
 		return Never();
 	}
+	Future<std::vector<Optional<StorageMetrics>>> getStorageMetricsBatch(std::vector<KeyRange> const& ranges,
+	                                                                     int) const override {
+		return std::vector<Optional<StorageMetrics>>(ranges.size());
+	}
 	Future<Standalone<VectorRef<KeyRef>>> splitStorageMetrics(KeyRange const&,
 	                                                          StorageMetrics const&,
 	                                                          StorageMetrics const&,
