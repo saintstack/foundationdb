@@ -863,6 +863,33 @@ void DDQueue::processRelocationComplete(const RelocateData& done) {
 	}
 }
 
+void DDQueue::supersedeQueuedRestoredMoves(KeyRangeRef keys) {
+	std::vector<RelocateData> superseded;
+	std::set<UID> seen;
+	auto ranges = queueMap.intersectingRanges(keys);
+	for (auto r = ranges.begin(); r != ranges.end(); ++r) {
+		RelocateData const& queued = r->value();
+		// Queued, not launched: a launched restored move is in inFlight and follows the ordinary rules.
+		if (queued.isRestore() && !queued.src.empty() && queue[queued.src[0]].contains(queued) &&
+		    seen.insert(queued.dataMoveId).second) {
+			superseded.push_back(queued);
+		}
+	}
+	for (RelocateData const& restored : superseded) {
+		for (UID const& server : restored.src) {
+			queue[server].erase(restored);
+		}
+		queueMap.insert(restored.keys, RelocateData());
+		queuedRelocations--;
+		finishRelocation(restored.priority, restored.healthPriority);
+		TraceEvent(SevInfo, "RestoredMoveSuperseded", distributorId)
+		    .detail("DataMoveID", restored.dataMoveId)
+		    .detail("Range", restored.keys)
+		    .detail("NewRange", keys);
+		enqueueCancelledDataMove(restored.dataMoveId, restored.dataMove->meta.ranges.front(), ddEnabledState);
+	}
+}
+
 void DDQueue::queueRelocation(RelocateShard rs, std::set<UID>& serversToLaunchFrom) {
 	PipelineMutation mutation(*this);
 	//TraceEvent("QueueRelocationBegin").detail("Begin", rd.keys.begin).detail("End", rd.keys.end);
@@ -870,6 +897,9 @@ void DDQueue::queueRelocation(RelocateShard rs, std::set<UID>& serversToLaunchFr
 	// remove all items from both queues that are fully contained in the new relocation (i.e. will be overwritten)
 	bool destinationFailureRetry = rs.retryIntent.present();
 	RelocateData rd(rs);
+	if (SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE && !rd.isRestore()) {
+		supersedeQueuedRestoredMoves(rd.keys);
+	}
 	if (destinationFailureRetry) {
 		auto ranges = queueMap.intersectingRanges(rd.keys);
 		for (auto r = ranges.begin(); r != ranges.end(); ++r) {
@@ -992,6 +1022,22 @@ void DDQueue::queueRelocation(RelocateShard rs, std::set<UID>& serversToLaunchFr
 			fetchingSourcesQueue.insert(rrs);
 			getSourceActors.insert(rrs.keys,
 			                       getSourceServersForRange(this, rrs, fetchSourceServersComplete, fetchSourceLock));
+		} else if (rd.isRestore() && SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE && rrs.randomId == rd.randomId &&
+		           rrs.keys == rd.keys) {
+			// A restored move already knows its source servers, so it skips source discovery and goes straight
+			// into the per-server queues, where it waits for busyness like any other move.
+			rrs.keys = affectedQueuedItems[r];
+			rrs.interval = TraceInterval("QueuedRelocation", rrs.randomId);
+			queuedRelocations++;
+			TraceEvent(SevVerbose, "QueuedRelocationsChanged")
+			    .detail("DataMoveID", rrs.dataMoveId)
+			    .detail("RandomID", rrs.randomId)
+			    .detail("Total", queuedRelocations);
+			startRelocation(rrs.priority, rrs.healthPriority);
+			for (int i = 0; i < rrs.src.size(); i++) {
+				queue[rrs.src[i]].insert(rrs);
+			}
+			serversToLaunchFrom.insert(rrs.src.begin(), rrs.src.end());
 		} else {
 			RelocateData newData(rrs);
 			newData.keys = affectedQueuedItems[r];
@@ -1172,6 +1218,16 @@ void DDQueue::launchQueuedWork(std::set<RelocateData, std::greater<RelocateData>
 			throw dd_config_changed();
 		}
 
+		// The finish stage is a shared resource that busyness does not cover: do not start more moves while
+		// the ones already fetched wait for it. The skipped move stays queued; processCompletedRelocations
+		// relaunches queued work once the pile drops below the cap.
+		if (SERVER_KNOBS->DD_MAX_FETCHED_UNFINISHED > 0 && !rd.isRestore() &&
+		    rd.priority < SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY &&
+		    fetchKeysComplete.size() >= SERVER_KNOBS->DD_MAX_FETCHED_UNFINISHED) {
+			launchBlockedByFinishCap = true;
+			continue;
+		}
+
 		// If having a bulk load task overlapping the rd range,
 		// attach bulk load task to the input rd if rd is not a data move
 		// for unhealthy. Make the bulk load task visible on the global task map
@@ -1203,8 +1259,17 @@ void DDQueue::launchQueuedWork(std::set<RelocateData, std::greater<RelocateData>
 			}
 		}
 
+		if (rd.isRestore() && SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE) {
+			// A restored move is the older request: it waits for an overlapping in-flight relocation instead of
+			// preempting it. A newer overlapping request supersedes it while it is still queued.
+			for (auto it = intersectingInFlight.begin(); it != intersectingInFlight.end(); ++it) {
+				overlappingInFlight = overlappingInFlight || inFlightActors.liveActorAt(it->range().begin);
+			}
+		}
+
 		if (overlappingInFlight) {
-			ASSERT(!rd.isRestore());
+			ASSERT(!rd.isRestore() || SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE);
+			launchBlockedByOverlap = launchBlockedByOverlap || rd.isRestore();
 			// logRelocation( rd, "SkippingOverlappingInFlight" );
 			continue;
 		}
@@ -1223,7 +1288,10 @@ void DDQueue::launchQueuedWork(std::set<RelocateData, std::greater<RelocateData>
 		// SOMEDAY: the list of source servers may be outdated since they were fetched when the work was put in the
 		// queue
 		// FIXME: we need spare capacity even when we're just going to be cancelling work via TEAM_HEALTHY
-		if (!rd.isRestore() && !canLaunchSrc(rd, teamSize, singleRegionTeamSize, busymap, cancellableRelocations)) {
+		// A restored move already holds its destination assignment, so source busyness never defers it: at priority
+		// 110 it would starve behind newer higher-priority work on the same servers.
+		if ((!rd.isRestore() || SERVER_KNOBS->DD_TEST_RESTORED_MOVES_CHECK_SRC_BUSYNESS) &&
+		    !canLaunchSrc(rd, teamSize, singleRegionTeamSize, busymap, cancellableRelocations)) {
 			// logRelocation( rd, "SkippingQueuedRelocation" );
 			if (rd.bulkLoadTask.present()) {
 				TraceEvent(SevError, "DDBulkLoadTaskDelayedByBusySrc", this->distributorId)
@@ -1240,7 +1308,7 @@ void DDQueue::launchQueuedWork(std::set<RelocateData, std::greater<RelocateData>
 		// logRelocation( rd, "LaunchingRelocation" );
 		DebugRelocationTraceEvent(rd.interval.end(), distributorId).detail("Result", "Success");
 
-		if (!rd.isRestore()) {
+		if (!rd.isRestore() || SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE) {
 			queuedRelocations--;
 			TraceEvent(SevVerbose, "QueuedRelocationsChanged")
 			    .detail("DataMoveID", rd.dataMoveId)
@@ -1329,6 +1397,12 @@ void DDQueue::launchQueuedWork(std::set<RelocateData, std::greater<RelocateData>
 
 			launch(rrs, busymap, singleRegionTeamSize);
 			activeRelocations++;
+			if (SERVER_KNOBS->DD_TEST_MAX_INFLIGHT > 0 && activeRelocations > SERVER_KNOBS->DD_TEST_MAX_INFLIGHT) {
+				TraceEvent(SevError, "DDTestInFlightExceedsBound", distributorId)
+				    .detail("InFlight", activeRelocations)
+				    .detail("Bound", SERVER_KNOBS->DD_TEST_MAX_INFLIGHT)
+				    .detail("FetchKeysComplete", fetchKeysComplete.size());
+			}
 			TraceEvent(SevVerbose, "InFlightRelocationChange")
 			    .detail("Launch", rrs.dataMoveId)
 			    .detail("Total", activeRelocations);
@@ -1584,6 +1658,7 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 	PromiseStream<RelocateData> dataTransferComplete(self->dataTransferComplete);
 	PromiseStream<RelocateData> relocationComplete(self->relocationComplete);
 	bool signalledTransferComplete = false;
+	bool fetchComplete = false;
 	// Source transfer completion is shared across retries, while each attempt registers new destination work.
 	bool ownsDestBusyness = false;
 	bool retryAfterDestinationTeamFailure = false;
@@ -2260,6 +2335,7 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 				                                          doBulkLoading ? rd.bulkLoadTask.get().coreState
 				                                                        : Optional<BulkLoadTaskState>());
 			}
+			params->finishPriority = finishLockPriority(rd.isRestore(), rd.priority);
 			Future<Void> doMoveKeys = self->txnProcessor->moveKeys(*params);
 			Future<Void> pollHealth = signalledTransferComplete && !ddEnabledState->shardEncodeLocationMetadata()
 			                              ? Never()
@@ -2267,7 +2343,7 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 			try {
 				while (true) {
 					Future<Void> dataMovementFuture =
-					    signalledTransferComplete ? Never() : dataMovementComplete.getFuture();
+					    signalledTransferComplete || fetchComplete ? Never() : dataMovementComplete.getFuture();
 					auto res = co_await race(doMoveKeys, pollHealth, dataMovementFuture);
 					if (res.index() == 0) {
 						if (!extraIds.empty()) {
@@ -2309,6 +2385,7 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 								                                              ? rd.bulkLoadTask.get().coreState
 								                                              : Optional<BulkLoadTaskState>());
 							}
+							params->finishPriority = finishLockPriority(rd.isRestore(), rd.priority);
 							doMoveKeys = self->txnProcessor->moveKeys(*params);
 						} else {
 							self->fetchKeysComplete.insert(rd);
@@ -2357,7 +2434,8 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 						                 : delay(SERVER_KNOBS->HEALTH_POLL_TIME, TaskPriority::DataDistributionLaunch);
 					} else if (res.index() == 2) {
 						self->fetchKeysComplete.insert(rd);
-						if (!signalledTransferComplete) {
+						fetchComplete = true;
+						if (!signalledTransferComplete && !SERVER_KNOBS->DD_HOLD_BUSYNESS_UNTIL_COMPLETE) {
 							signalledTransferComplete = true;
 							self->dataTransferComplete.send(rd);
 							ownsDestBusyness = false;
@@ -3024,7 +3102,7 @@ struct DDQueueImpl {
 			DDQueue::PipelineMutation mutation(*state->self);
 			state->self->pendingGateRelocations--;
 			state->self->updatePipelineFull();
-			if (rs.isRestore()) {
+			if (rs.isRestore() && !SERVER_KNOBS->DD_ADOPT_RESTORED_MOVES_INTO_QUEUE) {
 				ASSERT(rs.dataMove != nullptr);
 				ASSERT(rs.dataMoveId.isValid());
 				state->self->launchQueuedWork(RelocateData(rs), state->self->ddEnabledState);
@@ -3121,6 +3199,19 @@ struct DDQueueImpl {
 				TraceEvent("RelocationCompleteBatchDrain", state->self->distributorId)
 				    .suppressFor(1.0)
 				    .detail("Drained", drained + 1);
+			}
+			if ((state->self->launchBlockedByFinishCap &&
+			     state->self->fetchKeysComplete.size() < SERVER_KNOBS->DD_MAX_FETCHED_UNFINISHED) ||
+			    state->self->launchBlockedByOverlap) {
+				state->self->launchBlockedByFinishCap = false;
+				state->self->launchBlockedByOverlap = false;
+				bool wasEmpty = state->serversToLaunchFrom.empty();
+				for (auto const& [serverId, serverQueue] : state->self->queue) {
+					state->serversToLaunchFrom.insert(serverId);
+				}
+				if (wasEmpty && !state->serversToLaunchFrom.empty()) {
+					scheduleQueuedServerWork(state);
+				}
 			}
 			validate(state);
 		}
@@ -3332,6 +3423,9 @@ struct DDQueueImpl {
 };
 
 Reference<IDDRelocationQueue> makeDDRelocationQueue(DDQueueInitParams const& params) {
+	if (SERVER_KNOBS->DD_RELOCATION_QUEUE_IMPLEMENTATION == 1) {
+		return makeDDSimpleRelocationQueue(params);
+	}
 	return makeReference<DDQueue>(params);
 }
 

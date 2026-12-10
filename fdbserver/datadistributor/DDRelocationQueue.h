@@ -20,6 +20,7 @@
 #ifndef FOUNDATIONDB_DDRELOCATIONQUEUE_H
 #define FOUNDATIONDB_DDRELOCATIONQUEUE_H
 
+#include <limits>
 #include <numeric>
 
 #include "DataDistribution.h"
@@ -129,6 +130,19 @@ struct DDQueueInitParams {
 
 // Builds the relocation queue DD runs. Which implementation to build is decided here.
 Reference<IDDRelocationQueue> makeDDRelocationQueue(DDQueueInitParams const& params);
+
+// The order in which a move enters the finish stage when DD_PRIORITY_ORDERED_FINISH_LOCK is on: by DD priority, except
+// that a restored move goes first. It is the oldest work, already holds its destination assignment, and its own
+// priority is the lowest, so ordering it by that would make it finish after every move requested since the restart.
+inline int finishLockPriority(bool restored, int priority) {
+	if (!SERVER_KNOBS->DD_PRIORITY_ORDERED_FINISH_LOCK) {
+		return 0;
+	}
+	return restored ? std::numeric_limits<int>::max() : priority;
+}
+
+// The experimental second implementation, in DDRelocationQueueSimple.cpp.
+Reference<IDDRelocationQueue> makeDDSimpleRelocationQueue(DDQueueInitParams const& params);
 
 // DDQueue receives RelocateShard from any other DD components and schedules the actual movements
 class DDQueue : public IDDRelocationQueue {
@@ -264,6 +278,8 @@ public:
 	int activeRelocations;
 	int queuedRelocations;
 	int pendingGateRelocations; // forwarded by pipelineGateActor but not yet consumed by DDQueue
+	bool launchBlockedByOverlap = false; // a restored move waits for an overlapping in-flight relocation to finish
+	bool launchBlockedByFinishCap = false; // a launch was skipped because DD_MAX_FETCHED_UNFINISHED was reached
 	int64_t bytesWritten;
 	int teamSize;
 	int singleRegionTeamSize;
@@ -386,6 +402,8 @@ public:
 
 	// Schedules cancellation of a data move.
 	void enqueueCancelledDataMove(UID dataMoveId, KeyRange range, const DDEnabledState* ddEnabledState);
+	// A newer relocation overlapping a queued restored move cancels it, with cleanup, instead of racing it.
+	void supersedeQueuedRestoredMoves(KeyRangeRef keys);
 
 	void refreshCounter();
 
