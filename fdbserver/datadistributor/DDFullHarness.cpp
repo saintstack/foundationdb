@@ -222,6 +222,32 @@ struct Placement {
 	std::set<UID> excludedServers;
 	std::set<int> landedOnExcluded;
 
+	// DD_FULL_HARNESS_OPLOG=<file> appends one JSON line per placement event: the trace a conformance replay checks
+	// against design/tla/Reconciler.tla.
+	FILE* opLog = getenv("DD_FULL_HARNESS_OPLOG") ? fopen(getenv("DD_FULL_HARNESS_OPLOG"), "a") : nullptr;
+	static std::string uidList(std::vector<UID> const& ids) {
+		std::string out = "[";
+		for (UID id : ids) {
+			out += format("%s\"%s\"", out.size() > 1 ? "," : "", id.toString().c_str());
+		}
+		return out + "]";
+	}
+	void logOp(const char* op, std::string const& fields) const {
+		if (opLog) {
+			fprintf(opLog, "{\"t\":%.3f,\"op\":\"%s\"%s}\n", now(), op, fields.c_str());
+			fflush(opLog);
+		}
+	}
+	void logInit() const {
+		for (int i = 0; i < numShards(); i++) {
+			logOp("init", format(",\"shard\":%d,\"owners\":%s", i, uidList(owners[i]).c_str()));
+		}
+	}
+	void markExcluded(UID id) {
+		excludedServers.insert(id);
+		logOp("exclude", format(",\"server\":\"%s\"", id.toString().c_str()));
+	}
+
 	int numShards() const { return owners.size(); }
 	KeyRange range(int shard) const { return KeyRangeRef(bounds[shard], bounds[shard + 1]); }
 	KeyRange range(int first, int last) const { return KeyRangeRef(bounds[first], bounds[last]); }
@@ -355,6 +381,7 @@ public:
 					placement->destinationOf.erase(dest);
 				}
 			}
+			placement->logOp("cleanup", format(",\"move\":\"%s\"", dataMoveId.toString().c_str()));
 			placement->records.erase(it);
 			placement->cleanedUpMoves++;
 		}
@@ -439,6 +466,15 @@ private:
 		} liveMove{ p, params.dataMoveId, shard };
 		p->liveMoves.insert(params.dataMoveId);
 		p->runningOnShard[shard]++;
+		if (!p->persistMoves) {
+			p->logOp("start",
+			         format(",\"move\":\"%s\",\"first\":%d,\"last\":%d,\"dest\":%s,\"resumed\":%s",
+			                params.dataMoveId.toString().c_str(),
+			                first,
+			                last,
+			                Placement::uidList(destination).c_str(),
+			                p->keyServersDestination && p->inflightDestination.count(shard) ? "true" : "false"));
+		}
 		if (p->keyServersDestination && !p->persistMoves) {
 			if (p->inflightDestination.count(shard)) {
 				p->resumedMoves++;
@@ -462,6 +498,7 @@ private:
 					const UID other = current->second;
 					auto record = p->records.find(other);
 					if (record != p->records.end()) {
+						p->logOp("cleanup", format(",\"move\":\"%s\"", other.toString().c_str()));
 						for (int j = record->second.shard; j < record->second.lastShard; j++) {
 							p->destinationOf.erase(j);
 						}
@@ -474,6 +511,13 @@ private:
 			if (p->records.count(params.dataMoveId)) {
 				p->resumedMoves++;
 			}
+			p->logOp("start",
+			         format(",\"move\":\"%s\",\"first\":%d,\"last\":%d,\"dest\":%s,\"resumed\":%s",
+			                params.dataMoveId.toString().c_str(),
+			                first,
+			                last,
+			                Placement::uidList(destination).c_str(),
+			                p->records.count(params.dataMoveId) ? "true" : "false"));
 			p->records[params.dataMoveId] = { first, last, destination };
 			for (int i = first; i < last; i++) {
 				p->destinationOf[i] = params.dataMoveId;
@@ -484,6 +528,7 @@ private:
 			p->liveMoves.erase(params.dataMoveId);
 			co_await Future<Void>(Never());
 		}
+		p->logOp("fetched", format(",\"move\":\"%s\"", params.dataMoveId.toString().c_str()));
 		params.dataMovementComplete.send(Void());
 		co_await delay(p->finishSeconds);
 		if (p->epoch != epoch) {
@@ -492,6 +537,12 @@ private:
 		}
 		const bool onExcluded = std::any_of(
 		    destination.begin(), destination.end(), [&](UID id) { return p->excludedServers.count(id) > 0; });
+		p->logOp("finish",
+		         format(",\"move\":\"%s\",\"first\":%d,\"last\":%d,\"dest\":%s",
+		                params.dataMoveId.toString().c_str(),
+		                first,
+		                last,
+		                Placement::uidList(destination).c_str()));
 		for (int i = first; i < last; i++) {
 			p->owners[i] = destination;
 			if (onExcluded) {
@@ -688,6 +739,7 @@ struct DrainFixture {
 			std::sort(team.begin(), team.end());
 			placement.owners.push_back(team);
 		}
+		placement.logInit();
 		markMemory("fake keyspace (bounds, owners)");
 
 		startDD();
@@ -903,6 +955,7 @@ struct DrainFixture {
 	// Kills the distributor: every one of its actors is cancelled and its structures are dropped. Moves in flight are
 	// abandoned where they are; the placement keeps whatever had been applied.
 	Future<Void> stopDD() {
+		placement.logOp("kill", "");
 		placement.epoch++;
 		trackerCancelled = true;
 		queueRunning.cancel();
@@ -985,6 +1038,10 @@ Future<Void> drainWithRestarts(int numServers,
 	const double wallStart = timer();
 	DrainFixture f(numServers, numShards, withTracker, perMachine, persist, scenario.smallPeriod, scenario.smallRun);
 	f.placement.keyServersDestination = scenario.keyServersDestination || scenario.switchFormat;
+	f.placement.logOp("mode",
+	                  format(",\"persist\":%s,\"keyServers\":%s",
+	                         persist ? "true" : "false",
+	                         f.placement.keyServersDestination ? "true" : "false"));
 	co_await delay(30.0);
 
 	std::vector<UID> excluded;
@@ -992,7 +1049,7 @@ Future<Void> drainWithRestarts(int numServers,
 	for (int k = 0; k < numExcluded; k++) {
 		const StorageServerInterface& ssi = f.servers[(static_cast<int64_t>(k) * numServers) / numExcluded];
 		excluded.push_back(ssi.id());
-		f.placement.excludedServers.insert(ssi.id());
+		f.placement.markExcluded(ssi.id());
 		held += f.placement.shardsOn(ssi.id());
 		f.tc->setExcluded(AddressExclusion(ssi.address().ip, ssi.address().port));
 	}
@@ -1042,7 +1099,7 @@ Future<Void> drainWithRestarts(int numServers,
 				});
 				if (fresh != pm.dest.end()) {
 					excluded.push_back(*fresh);
-					f.placement.excludedServers.insert(*fresh);
+					f.placement.markExcluded(*fresh);
 					break;
 				}
 			}
