@@ -1,0 +1,80 @@
+# TLA+ models of data distribution mechanisms
+
+These are small TLA+ models of mechanisms in today's data distributor, written to find design errors before building changes. They are
+not a specification of the reconciler described in `design/dd-reconciler.md`; that specification is not written yet. They are checked
+with TLC, which explores every state within the bounds of each configuration. A pass means "no violation within those bounds", not a
+proof. Read "Simplifications" before trusting a pass.
+
+## Running
+
+```
+TLA2TOOLS=/path/to/tla2tools.jar ./check.sh              # every configuration, one verdict line each
+TLA2TOOLS=/path/to/tla2tools.jar ./check.sh MC.cfg       # one configuration
+java -cp tla2tools.jar tlc2.TLC -workers 1 -deadlock -config MC.cfg MC.tla
+```
+
+TLC binds a local port, which some sandboxes forbid. The module for `X.cfg` or `X_variant.cfg` is `X.tla`; `MC.tla` extends `DataMove.tla`.
+
+## Specifications
+
+| Module | Models | Properties |
+|---|---|---|
+| `DataMove` (instantiated by `MC`) | The shard-encoded data move protocol (start in chunks, fetch, finish, cancel, restart) across data distributor crashes. One DD at a time; each action is one transaction on the system keyspace. 3 servers, 3 moves, 2 chunks, up to 2 crashes. | Invariants `Consistent`, `DestIdMatch`, `SrcNonEmpty`, `DataSafe`, `OwnedByMove`, `CoveredByDest`; liveness `AllDone` |
+| `Admission` | When a move's busyness slot is released, against how many moves are in flight; and a launcher that stops until woken | `InFlightWithinSlots` / `InFlightWithinStages`; liveness `Drains` |
+| `FinishLock` | The order in which waiting moves are admitted to the finish stage (`fifo`, `priority`, `reserved`), with urgent, ordinary and restored clients | `NoOvertake`; progress for urgent and ordinary clients |
+| `Starve` | Whether a restored (persisted) move can starve behind higher-priority work on one source server | `WithinCap`, `WithinCapPlusRestored`, `WithinCapPlusBudget`; liveness `RestoredLaunches`, `AllRestoredDone` |
+| `WatchLifecycle` | Registration, break, move, split and merge of size watches in a push design for the shard tracker | `RegisteredWhenWatched`, `WatchOnOwner`, `RowsTile`; liveness `EventuallyHandled` |
+
+## Verdicts
+
+Reproduced with `check.sh` on 2026-12-11 (TLC 2.19, one worker, 900 s limit per configuration). A configuration marked "demonstrates" is
+expected to fail: it keeps a failure mode in view or acts as a negative control.
+
+| Configuration | Varies | Verdict |
+|---|---|---|
+| `MC.cfg` | persisted moves join the queue on restart (`adopt`), launch budget 1 | PASS |
+| `MC_unpaced.cfg` | launch budget 3 | PASS |
+| `MC_bypass.cfg` | all persisted moves launch at once on restart | PASS |
+| `MC_drop.cfg` | on restart at most the launch budget launches and the rest are forgotten | VIOLATED (liveness): demonstrates that a forgotten persisted move never completes |
+| `MC_nofetchcheck.cfg` | finish does not check that the destination has fetched | VIOLATED (`DataSafe`): negative control, shows the check is what keeps data safe |
+| `MC_testonly_conflictclean.cfg` | a conflicting start cleans up the other move (a test workload's policy) | VIOLATED (liveness): demonstrates |
+| `Admission_today.cfg` | slot released when the fetch completes | VIOLATED (`InFlightWithinSlots`): demonstrates that in flight can exceed the slot bound when finishes lag |
+| `Admission_holdtillcomplete.cfg`, `Admission_staged.cfg` | slot held until the move completes; staged cap | PASS |
+| `Admission_latched_nowake.cfg` | launcher latches on the finish cap and nothing wakes it | VIOLATED (liveness): demonstrates a lost wake-up |
+| `Admission_latched_wake.cfg` | the same, with a wake-up | PASS |
+| `FinishLock_fifo_overtake.cfg` | arrival order | VIOLATED (`NoOvertake`): demonstrates that an ordinary waiter can be admitted ahead of an urgent one |
+| `FinishLock_fifo_progress.cfg` | arrival order, progress only | PASS |
+| `FinishLock_priority_overtake.cfg` | urgent first | PASS |
+| `FinishLock_priority_starve.cfg` | urgent first, with urgent clients re-requesting | VIOLATED (liveness): demonstrates that ordinary waiters can starve |
+| `FinishLock_reserved.cfg` | permits reserved for ordinary clients | PASS |
+| `FinishLock_restored_first.cfg`, `FinishLock_restored_first_reserved.cfg` | restored moves admitted first | PASS |
+| `FinishLock_restored_last.cfg` | restored moves admitted last | VIOLATED (liveness): demonstrates that a restored move can be starved |
+| `Starve_gate.cfg` | restored move admitted through the same gate as newer work | VIOLATED (`RestoredLaunches`): demonstrates starvation |
+| `Starve_bypass.cfg` | restored move bypasses the source busyness check | PASS (the slot cap may be exceeded by one per restored move) |
+| `Starve_bypass_strictcap.cfg` | the same, asserting the strict cap | VIOLATED (`WithinCap`): shows the price of the bypass |
+| `Starve_ownbudget.cfg` | restored moves have their own budget | PASS |
+| `WatchLifecycle.cfg`, `WatchLifecycle_r9.cfg` | 2 cells, 2 servers; one break, move, merge and split at most | PASS (131,960 distinct states in an earlier run; the registration cap of 9 gives the same count) |
+| `WatchLifecycle_n3.cfg` | 3 cells | PASS (1,483,172 distinct states in an earlier run) |
+| `WatchLifecycle_nogen.cfg` | drops are not matched by registration generation | VIOLATED (`RegisteredWhenWatched`): demonstrates that a stale drop deletes a newer registration |
+| `WatchLifecycle_noimmediate.cfg` | no answer when a watch is registered on a range already over its maximum | VIOLATED (liveness): demonstrates that growth while unwatched is lost |
+
+## Simplifications
+
+`DataMove`: one DD at a time (no second, stale DD; the lock that fences it is not modelled); one chunk per transaction; destination
+readiness is an atomic guard in the finish step, so the real wait-then-reverify gap is not modelled and neither is a destination that
+loses fetched data while assigned; each move id is requested once, so a livelock that depends on the DD re-requesting a cancelled move
+is not covered; checkpoints, bulk load, TSS and multi-region are omitted; the server-to-shard mapping is reduced to a boolean; a start
+that hits a conflict with no persisted data-move record aborts without a tombstone (the code's behaviour there is not verified).
+`FinishLock`: permit amounts above 1, cancellation, and the plan and commit steps are not modelled. `Admission` and `Starve` abstract the
+queue to slots and streams. `WatchLifecycle`: messages from the DD to a server are not queued; a drop is a pending step that may be
+applied after later registrations; notifications in flight are lost on a break; versions and other thresholds are not modelled.
+
+## Code to model
+
+| Model action | Code |
+|---|---|
+| `StartChunk`, `StartFinalize` | `startMoveShards` in `fdbserver/core/MoveKeys.cpp` |
+| `Finish` | `finishMoveShards` and `reverifyShardsAndCommit` |
+| `Clean`, `CleanNext`, `ConflictClean` | `cleanUpDataMoveCore`, and `cleanUpDataMoveBackground` (tombstone removal) |
+| `Restart`, `Launch`, `Supersede`, `Valid` | `resumeFromDataMoves` and `DataMove::validateShard`; in the queue, `queueRelocation`, `launchQueuedWork`, `cancelDataMove` |
+| `fetched`, `Fetch` | the wait for destination readiness, `waitForShardsDestServers` |

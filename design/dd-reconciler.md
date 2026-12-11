@@ -262,7 +262,7 @@ must reproduce on the existing DD and pass on the new one `(proposed for the rep
 | Read-only typed state view (`DDStateView`: servers, shards, moves, conditions such as UnderReplicated and MoveWithoutDataMove, exclusion progress counted in shards) | built, computed from the keys, takes no lock and writes nothing; progress is counted in shards, not bytes; a snapshot is not one consistent version |
 | Interfaces in front of the tracker, queue and team collection, with an alternative queue selectable by a knob | built, off by default |
 | Scale harness (real DD components over fakes, restarts, location-format switch) | built; fakes answer instantly and never fail |
-| TLA+: data move, cancel and restart across DD crashes (3 servers, 2 to 3 moves, 2 chunks); queue admission; finish-stage lock order; starvation of a restored move; size-watch lifecycle | model-checked at those small bounds; they model today's mechanisms, not the reconciler |
+| TLA+ models in `design/tla/`: data move, cancel and restart across DD crashes (3 servers, 3 moves, 2 chunks); queue admission; finish-stage lock order; starvation of a restored move; size-watch lifecycle | model-checked at those small bounds, with a verdict per configuration reproducible by `check.sh`; they model today's mechanisms, not the reconciler |
 | Specification of the reconciler, operations catalogue review, TLAPS proofs, conformance replay, controllers, partitioning, budget ledger | not started |
 
 The specifications that exist found real errors in designs, and in today's behaviour: a latched launcher that loses a wake-up, a stale
