@@ -74,7 +74,10 @@ def convert(events):
             dest = set(srv(u) for u in e["dest"])
             if r in ptarget and not (e["resumed"] and ptarget[r] == dest):
                 # a new move over a persisted destination replaces it (original format: no cleanup event precedes it)
-                emit(i, a="Cancel", r=r)
+                if want[r] != dest:
+                    want[r] = dest
+                    emit(i, a="Propose", r=r, t=sorted(dest))
+                emit(i, a="Replan", r=r)
                 has[r] = has[r] & set(owners[r])
                 active -= 1
                 del ptarget[r]
@@ -154,6 +157,7 @@ CONSTANTS
     RecheckExcluded = TRUE
     PolicyRepairs = TRUE
     ReportBlocked = TRUE
+    Replan = TRUE
 INVARIANTS TypeOK DataAvailable OwnersHaveData FloorHeld BudgetHeld NotReplayed
 """
 

@@ -11,7 +11,7 @@
    Steps. Start(r) records a move to the proposed set after the core validates it (a valid set has K servers, all up) and the budget
    allows. The destination fetches (Fetch), a storage-side step that needs a live copy. Finish(r) makes the target the owner set once
    every target server is up and has the data, and only then drops the replicas that are not wanted. Cancel(r) abandons a move whose
-   target has lost a server. After a crash, AdoptMove(r) re-adopts a persisted move. Repair(r) is the policy's eventual correction
+   target has lost a server. ReplanMove(r) replaces a valid persisted move when the policy now wants a different valid set. After a crash, AdoptMove(r) re-adopts a persisted move. Repair(r) is the policy's eventual correction
    when its proposal is no longer valid.
 
    The policy is a nondeterministic choice: Propose(r, T) sets any set T. The safety invariants must hold for every such choice;
@@ -47,7 +47,8 @@ CONSTANTS
     Adopt,              \* TRUE: a restarted DD re-adopts persisted moves; FALSE leaves them with no driver
     RecheckExcluded,    \* TRUE: a move whose target was excluded is cancelled and is not finished
     PolicyRepairs,      \* TRUE: a policy corrects an invalid proposal; FALSE: it never does
-    ReportBlocked       \* TRUE: a stalled controller reports why in BlockReason
+    ReportBlocked,      \* TRUE: a stalled controller reports why in BlockReason
+    Replan              \* TRUE: a valid persisted move is replaced when the policy now wants a different valid set
 
 ASSUME K \in Nat /\ K >= 1 /\ K <= Cardinality(Servers)
 ASSUME \A r \in Ranges : InitOwners[r] \subseteq Servers /\ Cardinality(InitOwners[r]) = K
@@ -164,6 +165,16 @@ Cancel(r) ==
     /\ running' = [running EXCEPT ![r] = FALSE]
     /\ UNCHANGED <<up, owners, want, failures, crashes, proposals, excluded, excludes>>
 
+CanReplan(r) == Replan /\ Moving(r) /\ want[r] # target[r] /\ Valid(want[r])
+
+\* The move's record is dropped and the data fetched toward the old target is discarded; owners are untouched.
+ReplanMove(r) ==
+    /\ CanReplan(r)
+    /\ has' = Cleared(r, target[r] \ owners[r])
+    /\ target' = [target EXCEPT ![r] = {}]
+    /\ running' = [running EXCEPT ![r] = FALSE]
+    /\ UNCHANGED <<up, owners, want, failures, crashes, proposals, excluded, excludes>>
+
 AdoptMove(r) ==
     /\ CanAdopt(r)
     /\ running' = [running EXCEPT ![r] = TRUE]
@@ -181,12 +192,13 @@ Next ==
     \/ Crash
     \/ \E r \in Ranges, T \in SUBSET Servers : Propose(r, T)
     \/ \E s \in Servers, r \in Ranges : Fetch(s, r)
-    \/ \E r \in Ranges : Start(r) \/ Finish(r) \/ Cancel(r) \/ AdoptMove(r) \/ Repair(r)
+    \/ \E r \in Ranges : Start(r) \/ Finish(r) \/ Cancel(r) \/ ReplanMove(r) \/ AdoptMove(r) \/ Repair(r)
 
 Fairness ==
     /\ WF_vars(\E r \in Ranges : Start(r))
     /\ WF_vars(\E r \in Ranges : Finish(r))
     /\ WF_vars(\E r \in Ranges : Cancel(r))
+    /\ WF_vars(\E r \in Ranges : ReplanMove(r))
     /\ WF_vars(\E r \in Ranges : AdoptMove(r))
     /\ WF_vars(\E r \in Ranges : Repair(r))
     /\ WF_vars(\E s \in Servers, r \in Ranges : Fetch(s, r))
@@ -229,11 +241,14 @@ BlockReason ==
     ELSE "none"
 
 Stuck ==
-    /\ \A r \in Ranges : ~CanStart(r) /\ ~CanFinish(r) /\ ~CanCancel(r) /\ ~CanAdopt(r) /\ ~CanRepair(r)
+    /\ \A r \in Ranges : ~CanStart(r) /\ ~CanFinish(r) /\ ~CanCancel(r) /\ ~CanReplan(r) /\ ~CanAdopt(r) /\ ~CanRepair(r)
     /\ \A s \in Servers, r \in Ranges : ~CanFetch(s, r)
 
 \* A controller with work left and nothing it can do says why.
 NoSilentStall == ((\E s \in Servers : excluded[s] /\ ~Done(s)) /\ Stuck) => BlockReason # "none"
+
+\* A reachability witness, not a property: a configuration that lists it as an invariant is expected to fail.
+NoReplanEnabled == \A r \in Ranges : ~CanReplan(r)
 
 DoneMeansEmpty == \A s \in Servers : (excluded[s] /\ \A r \in Ranges : s \notin owners[r] /\ s \notin target[r]) => \A r \in Ranges : ~has[s][r]
 

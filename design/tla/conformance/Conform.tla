@@ -19,6 +19,7 @@ CNext ==
         \/ e.a = "Fetch" /\ Fetch(e.s, e.r)
         \/ e.a = "Finish" /\ Finish(e.r)
         \/ e.a = "Cancel" /\ Cancel(e.r)
+        \/ e.a = "Replan" /\ ReplanMove(e.r)
         \/ e.a = "Adopt" /\ AdoptMove(e.r)
         \/ e.a = "Crash" /\ Crash
     /\ pos' = pos + 1

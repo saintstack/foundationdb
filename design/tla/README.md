@@ -69,6 +69,8 @@ expected to fail: it keeps a failure mode in view or acts as a negative control.
 | `RC_norecheckexcluded.cfg` | a move may finish onto a server excluded after the move started | VIOLATED (`PotentialOnlyRisesByEnvironment`): negative control, a controller step raised the exclusion potential |
 | `RC_norepair_silent.cfg` | the policy never corrects an invalid proposal and the core reports no blocked reason | VIOLATED (`NoSilentStall`): an exclusion that cannot progress and says nothing |
 | `RC_norepair_reported.cfg` | the policy never corrects an invalid proposal, but the core reports the reason | VIOLATED (temporal property `ExclusionSettles`): reporting is not progress; the contract is progress or a reported block, and this run has the block but the exclusion never completes, which is what the report is for |
+| `RC_noreplan.cfg` | a valid persisted move is never replaced: it finishes to its old target even if the policy now wants another | PASS: replanning is allowed by `RC.cfg`, not needed for safety or convergence |
+| `RC_replan_witness.cfg` | invariant that no replan is ever enabled | VIOLATED (`NoReplanEnabled`): a reachability witness, shows `RC.cfg` does exercise `ReplanMove` |
 | `FN.cfg` | lock check and move identity check both on | PASS |
 | `FN_nofence.cfg` | move identity check only | PASS: the identity check alone keeps a zombie from damaging a newer move |
 | `FN_nomatch.cfg` | lock check only | PASS: the lock alone suffices too |
@@ -111,12 +113,13 @@ last run is cut off mid-drain); `python3 conform.py oplog-restart-mid-drain.json
 | Run (shard location format) | Result |
 |---|---|
 | Records of moves in flight, with or without the shard tracker | all 101 steps replay: exclusion, proposals, starts, fetches, finishes, two crashes, and the re-adoption of every move in flight at a kill |
-| Original format (a destination left on the shard), with or without the tracker | MISMATCH at the first resumed move: the spec has no step for it. After a kill the DD starts a move on a shard that has a persisted destination and picks a different one (19 of 19 resumed moves in each run; the old destination held no excluded server), so the work already done toward the old destination is dropped. The spec adopts the persisted move, or cancels it only if its target is down or excluded |
+| Original format (a destination left on the shard), with or without the tracker | all 101 and 97 steps replay with `Replan`; without it the replay stops at the first resumed move. After a kill the DD starts a move on a shard that has a persisted destination and picks a different one (19 of 19 resumed moves in each run; the old destination held no excluded server), so the work already done toward the old destination is dropped. `ReplanMove` is the spec's step for it: a valid persisted move is cancelled when the policy wants a different valid set |
 | Neither (nothing records a move in flight) | skipped: a kill loses the move, which the model does not cover |
 
 The replay is a check that the spec is not contradicted by today's DD, not that the DD is correct: the first row says the spec's steps
-cover what the record-based format does at this size, the second row says today's original format does something the spec does not
-allow (or the spec is too strict: whether to re-plan a valid persisted move is a design question, not decided here). Two deletions from a
+cover what the record-based format does at this size, the second row says today's original format re-plans a valid persisted move after a restart, which the design document
+asks for (restart is re-planning, a move can be superseded) and which the first version of the spec did not allow; the spec now does, behind
+the `Replan` switch, and `RC.cfg` with it on passes every property. Two deletions from a
 log, a fetched event and a kill, are rejected at the expected steps. What the harness cannot show: multi-shard moves (merges) are not
 converted and are skipped, destinations are chosen by the real team collection over fake servers, nothing fails, and the budget in the
 spec is taken from the log and not from an independent bound.
