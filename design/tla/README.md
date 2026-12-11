@@ -99,6 +99,24 @@ the same atomic step as the write. In the real DD that verification and the comm
 re-verify in the transaction), which is exactly the gap not modelled. Passing is again "no violation at these bounds": one range, three
 servers, two generations.
 
+## Proof
+
+`ReconcilerProof.tla` is a TLAPS proof (253 obligations, all proved by `tlapm` 1.6.0-pre with its bundled Zenon and Z3) that `Reconciler.tla`
+keeps `TypeOK`, `OwnersHaveData`, `FloorHeld`, `BudgetHeld` and `DataAvailable` in every reachable state: `Safety == Spec => [](...)`. It
+does so by showing a single invariant `Inv` is true initially and preserved by every action (`StepInv`). Unlike a TLC pass, it holds for
+any number of servers and ranges and any `K`, `Budget` and `MaxFailures`; check it with `tlapm ReconcilerProof.tla` (it runs `ps`, so
+it needs an unrestricted shell on a sandboxed machine).
+
+What it assumes, as `ASSUME`s in the module: the sets are finite; `K >= 1`, `Budget` and `MaxFailures` are naturals and `MaxFailures < K`
+(fewer failures than replicas, the same assumption `RC_twofailures` shows is needed); each initial owner set has `K` servers; and
+`ValidateProposals`, `CheckFetched` and `AddBeforeRemove` are on. `RC.cfg` satisfies all of them, so the assumptions are consistent with
+the model TLC checks. `Adopt`, `RecheckExcluded`, `Replan`, `PolicyRepairs` and `ReportBlocked` are left free: the proof holds for each.
+
+What it does not cover: liveness (`EventuallyConverged`, `ExclusionSettles`), the exclusion properties (`PotentialOnlyRisesByEnvironment`,
+`NoSilentStall`, `DoneMeansEmpty`), and any configuration with a safeguard off (TLC's negative controls fail there, which is the point of
+them). The proof is about the specification, not the code: the distance between `Reconciler.tla` and the real DD is what the conformance
+replay below samples.
+
 ## Conformance replay
 
 `conformance/conform.py LOG` replays a recorded log of the full-DD harness through the actions of `Reconciler.tla` with TLC. The harness

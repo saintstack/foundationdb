@@ -224,12 +224,9 @@ EventuallyConverged == <>[]Converged \/ <>[]NotEnoughServers
 
 \* ---- Exclusion progress ----
 
-RECURSIVE SumOver(_, _)
-SumOver(S, f) == IF S = {} THEN 0 ELSE LET x == CHOOSE y \in S : TRUE IN f[x] + SumOver(S \ {x}, f)
-
 \* Replicas recorded on failed servers count 100 times a replica on an excluded server: under-replication first.
-Pot == 100 * SumOver(Ranges, [r \in Ranges |-> Cardinality(owners[r] \ UpSet)])
-       + SumOver(Ranges, [r \in Ranges |-> Cardinality(owners[r] \cap ExcludedSet)])
+Pot == 100 * Cardinality({x \in Ranges \X Servers : x[2] \in owners[x[1]] /\ ~up[x[2]]})
+       + Cardinality({x \in Ranges \X Servers : x[2] \in owners[x[1]] /\ excluded[x[2]]})
 
 \* The completion proof for an exclusion: nothing is assigned to s and it holds no data.
 Done(s) == (\A r \in Ranges : s \notin owners[r] /\ s \notin target[r]) /\ (\A r \in Ranges : ~has[s][r])
