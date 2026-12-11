@@ -25,7 +25,7 @@ TLC binds a local port, which some sandboxes forbid. The module for `X.cfg` or `
 | `FinishLock` | The order in which waiting moves are admitted to the finish stage (`fifo`, `priority`, `reserved`), with urgent, ordinary and restored clients | `NoOvertake`; progress for urgent and ordinary clients |
 | `Starve` | Whether a restored (persisted) move can starve behind higher-priority work on one source server | `WithinCap`, `WithinCapPlusRestored`, `WithinCapPlusBudget`; liveness `RestoredLaunches`, `AllRestoredDone` |
 | `WatchLifecycle` | Registration, break, move, split and merge of size watches in a push design for the shard tracker | `RegisteredWhenWatched`, `WatchOnOwner`, `RowsTile`; liveness `EventuallyHandled` |
-| `Reconciler` (instantiated by `RC`) | The reconciler core: observed placement and move records, a nondeterministic policy proposal per range, controller steps (start, fetch, finish, cancel, adopt after a crash), and an environment of server failures, DD crashes and policy changes. 3 servers, 2 ranges, 2 replicas each, budget 1, at most 1 failure, 1 crash and 2 proposals. | `DataAvailable`, `OwnersHaveData`, `FloorHeld`, `BudgetHeld`, `QuietWhenConverged`; liveness `EventuallyConverged` |
+| `Reconciler` (instantiated by `RC`) | The reconciler core: observed placement and move records, a nondeterministic policy proposal per range, controller steps (start, fetch, finish, cancel, adopt after a crash), and an environment of server failures, exclusions, DD crashes and policy changes, with a progress potential for exclusions (I4). 3 servers, 2 ranges, 2 replicas each, budget 1, at most 1 failure, 1 exclusion, 1 crash and 2 proposals. | `DataAvailable`, `OwnersHaveData`, `FloorHeld`, `BudgetHeld`, `QuietWhenConverged`, `DoneMeansEmpty`, `NoSilentStall`; action property `PotentialOnlyRisesByEnvironment`; liveness `EventuallyConverged`, `ExclusionSettles` |
 
 ## Verdicts
 
@@ -62,9 +62,12 @@ expected to fail: it keeps a failure mode in view or acts as a negative control.
 | `RC.cfg` | all safeguards on; the policy proposes any set of servers, valid or not | PASS |
 | `RC_nocheckfetched.cfg` | finish does not require the targets to be up and hold the data | VIOLATED (`OwnersHaveData`): negative control |
 | `RC_removefirst.cfg` | replicas are removed when a move starts, not when it finishes | VIOLATED (`FloorHeld`, reported first; the data-loss window is the same step): negative control |
-| `RC_noadopt.cfg` | a restarted DD does not re-adopt persisted moves | VIOLATED (liveness `EventuallyConverged`): demonstrates a persisted move left with no driver |
+| `RC_noadopt.cfg` | a restarted DD does not re-adopt persisted moves | VIOLATED (`NoSilentStall`, reported first; the stuck move has no driver and no reason): demonstrates a persisted move left with no driver |
 | `RC_novalidate.cfg` | the core accepts any proposal | VIOLATED (`FloorHeld`): negative control, shows validation is what lets any policy be safe |
 | `RC_twofailures.cfg` | up to 2 failures with 2 replicas per range | VIOLATED (`DataAvailable`): the assumption check; two replicas cannot survive two failures before repair |
+| `RC_norecheckexcluded.cfg` | a move may finish onto a server excluded after the move started | VIOLATED (`PotentialOnlyRisesByEnvironment`): negative control, a controller step raised the exclusion potential |
+| `RC_norepair_silent.cfg` | the policy never corrects an invalid proposal and the core reports no blocked reason | VIOLATED (`NoSilentStall`): an exclusion that cannot progress and says nothing |
+| `RC_norepair_reported.cfg` | the policy never corrects an invalid proposal, but the core reports the reason | VIOLATED (temporal property `ExclusionSettles`): reporting is not progress; the contract is progress or a reported block, and this run has the block but the exclusion never completes, which is what the report is for |
 
 ## Reconciler
 
@@ -73,10 +76,12 @@ with a policy that may propose any set at all, which is the claim being tested: 
 fetched check and the re-adoption after a crash keep the safety invariants and let the system converge, for any proposal. Each
 negative control removes exactly one safeguard and fails exactly where it should, which shows that the checks can fail.
 
-What `Reconciler` covers from the operations catalogue in `design/dd-reconciler.md`: start, finish, cancel and resume of a move, and a
-policy that proposes. What it does not: split, merge, exclude and include, wiggle, per-server budgets, a stale second DD and the lock
+What `Reconciler` covers from the operations catalogue in `design/dd-reconciler.md`: start, finish, cancel and resume of a move, a
+policy that proposes, and exclusion progress (I4): `Pot` weights replicas on failed servers 100 times those on excluded servers, only a
+failure or an exclusion may raise it, `Done(s)` means no owner or target on `s` and no data on it, and a controller with work left and
+nothing it can do must name a reason. What it does not: split, merge, include, wiggle, per-server budgets, a stale second DD and the lock
 that fences it, data written during a move, locality, and more than one fetch source. Passing is "no violation at these bounds":
-three servers, two ranges, one failure, one crash, two proposals.
+three servers, two ranges, one failure, one exclusion, one crash, two proposals.
 
 ## Simplifications
 
