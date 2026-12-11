@@ -1,7 +1,8 @@
 # TLA+ models of data distribution mechanisms
 
-These are small TLA+ models of mechanisms in today's data distributor, written to find design errors before building changes. They are
-not a specification of the reconciler described in `design/dd-reconciler.md`; that specification is not written yet. They are checked
+Most of these are small TLA+ models of mechanisms in today's data distributor, written to find design errors before building changes.
+`Reconciler` (instantiated by `RC`) is different: a first specification of the reconciler core described in `design/dd-reconciler.md`.
+It is small and covers only some of that document's operations (see "Reconciler" below). They are checked
 with TLC, which explores every state within the bounds of each configuration. A pass means "no violation within those bounds", not a
 proof. Read "Simplifications" before trusting a pass.
 
@@ -24,6 +25,7 @@ TLC binds a local port, which some sandboxes forbid. The module for `X.cfg` or `
 | `FinishLock` | The order in which waiting moves are admitted to the finish stage (`fifo`, `priority`, `reserved`), with urgent, ordinary and restored clients | `NoOvertake`; progress for urgent and ordinary clients |
 | `Starve` | Whether a restored (persisted) move can starve behind higher-priority work on one source server | `WithinCap`, `WithinCapPlusRestored`, `WithinCapPlusBudget`; liveness `RestoredLaunches`, `AllRestoredDone` |
 | `WatchLifecycle` | Registration, break, move, split and merge of size watches in a push design for the shard tracker | `RegisteredWhenWatched`, `WatchOnOwner`, `RowsTile`; liveness `EventuallyHandled` |
+| `Reconciler` (instantiated by `RC`) | The reconciler core: observed placement and move records, a nondeterministic policy proposal per range, controller steps (start, fetch, finish, cancel, adopt after a crash), and an environment of server failures, DD crashes and policy changes. 3 servers, 2 ranges, 2 replicas each, budget 1, at most 1 failure, 1 crash and 2 proposals. | `DataAvailable`, `OwnersHaveData`, `FloorHeld`, `BudgetHeld`, `QuietWhenConverged`; liveness `EventuallyConverged` |
 
 ## Verdicts
 
@@ -57,6 +59,25 @@ expected to fail: it keeps a failure mode in view or acts as a negative control.
 | `WatchLifecycle_n3.cfg` | 3 cells | PASS (1,483,172 distinct states in an earlier run) |
 | `WatchLifecycle_nogen.cfg` | drops are not matched by registration generation | VIOLATED (`RegisteredWhenWatched`): demonstrates that a stale drop deletes a newer registration |
 | `WatchLifecycle_noimmediate.cfg` | no answer when a watch is registered on a range already over its maximum | VIOLATED (liveness): demonstrates that growth while unwatched is lost |
+
+| `RC.cfg` | all safeguards on; the policy proposes any set of servers, valid or not | PASS |
+| `RC_nocheckfetched.cfg` | finish does not require the targets to be up and hold the data | VIOLATED (`OwnersHaveData`): negative control |
+| `RC_removefirst.cfg` | replicas are removed when a move starts, not when it finishes | VIOLATED (`FloorHeld`, reported first; the data-loss window is the same step): negative control |
+| `RC_noadopt.cfg` | a restarted DD does not re-adopt persisted moves | VIOLATED (liveness `EventuallyConverged`): demonstrates a persisted move left with no driver |
+| `RC_novalidate.cfg` | the core accepts any proposal | VIOLATED (`FloorHeld`): negative control, shows validation is what lets any policy be safe |
+| `RC_twofailures.cfg` | up to 2 failures with 2 replicas per range | VIOLATED (`DataAvailable`): the assumption check; two replicas cannot survive two failures before repair |
+
+## Reconciler
+
+The first six rows of the table above are about mechanisms of today's DD; these configurations are about the reconciler. `RC.cfg` passes
+with a policy that may propose any set at all, which is the claim being tested: the core's validation, the add-before-remove order, the
+fetched check and the re-adoption after a crash keep the safety invariants and let the system converge, for any proposal. Each
+negative control removes exactly one safeguard and fails exactly where it should, which shows that the checks can fail.
+
+What `Reconciler` covers from the operations catalogue in `design/dd-reconciler.md`: start, finish, cancel and resume of a move, and a
+policy that proposes. What it does not: split, merge, exclude and include, wiggle, per-server budgets, a stale second DD and the lock
+that fences it, data written during a move, locality, and more than one fetch source. Passing is "no violation at these bounds":
+three servers, two ranges, one failure, one crash, two proposals.
 
 ## Simplifications
 
