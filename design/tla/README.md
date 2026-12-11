@@ -26,6 +26,7 @@ TLC binds a local port, which some sandboxes forbid. The module for `X.cfg` or `
 | `Starve` | Whether a restored (persisted) move can starve behind higher-priority work on one source server | `WithinCap`, `WithinCapPlusRestored`, `WithinCapPlusBudget`; liveness `RestoredLaunches`, `AllRestoredDone` |
 | `WatchLifecycle` | Registration, break, move, split and merge of size watches in a push design for the shard tracker | `RegisteredWhenWatched`, `WatchOnOwner`, `RowsTile`; liveness `EventuallyHandled` |
 | `Reconciler` (instantiated by `RC`) | The reconciler core: observed placement and move records, a nondeterministic policy proposal per range, controller steps (start, fetch, finish, cancel, adopt after a crash), and an environment of server failures, exclusions, DD crashes and policy changes, with a progress potential for exclusions (I4). 3 servers, 2 ranges, 2 replicas each, budget 1, at most 1 failure, 1 exclusion, 1 crash and 2 proposals. | `DataAvailable`, `OwnersHaveData`, `FloorHeld`, `BudgetHeld`, `QuietWhenConverged`, `DoneMeansEmpty`, `NoSilentStall`; action property `PotentialOnlyRisesByEnvironment`; liveness `EventuallyConverged`, `ExclusionSettles` |
+| `Fencing` (instantiated by `FN`) | A stale data distributor and the lock that fences it: two DD generations, the old one left alive as a zombie, each with an in-memory plan of the move it is driving; two switchable safeguards, the lock check (`Fence`) and the persisted-move identity check (`MatchMove`). 3 servers, 1 range, 2 replicas, 2 generations, at most 1 death, 1 failure, 2 proposals and 3 moves. | `DataAvailable`, `OwnersHaveData`, `FloorHeld`, `BudgetHeld`, `NoStaleWrites`; liveness `EventuallyConverged` (assuming the lock holder stays alive) |
 
 ## Verdicts
 
@@ -68,6 +69,11 @@ expected to fail: it keeps a failure mode in view or acts as a negative control.
 | `RC_norecheckexcluded.cfg` | a move may finish onto a server excluded after the move started | VIOLATED (`PotentialOnlyRisesByEnvironment`): negative control, a controller step raised the exclusion potential |
 | `RC_norepair_silent.cfg` | the policy never corrects an invalid proposal and the core reports no blocked reason | VIOLATED (`NoSilentStall`): an exclusion that cannot progress and says nothing |
 | `RC_norepair_reported.cfg` | the policy never corrects an invalid proposal, but the core reports the reason | VIOLATED (temporal property `ExclusionSettles`): reporting is not progress; the contract is progress or a reported block, and this run has the block but the exclusion never completes, which is what the report is for |
+| `FN.cfg` | lock check and move identity check both on | PASS |
+| `FN_nofence.cfg` | move identity check only | PASS: the identity check alone keeps a zombie from damaging a newer move |
+| `FN_nomatch.cfg` | lock check only | PASS: the lock alone suffices too |
+| `FN_neither.cfg` | neither | VIOLATED (`NoStaleWrites`): a zombie finishes or cancels a move that has since been replaced, wiping the newer move record |
+| `FN_neither_nowitness.cfg` | neither, without the `NoStaleWrites` witness | VIOLATED (liveness `EventuallyConverged`): the data-safety invariants still hold, because Finish re-checks live state atomically; what is lost is progress |
 
 ## Reconciler
 
@@ -83,6 +89,14 @@ nothing it can do must name a reason. What it does not: split, merge, include, w
 that fences it, data written during a move, locality, and more than one fetch source. Passing is "no violation at these bounds":
 three servers, two ranges, one failure, one exclusion, one crash, two proposals.
 
+## Fencing
+
+The `FN` rows show what the lock is worth in the model, not that the lock is needed: either safeguard alone passes, neither fails. The failure is a
+lost move record and a stuck controller, not lost data, and the data stays safe only because the model's Finish re-verifies the targets in
+the same atomic step as the write. In the real DD that verification and the commit are separate steps (wait for the destination, then
+re-verify in the transaction), which is exactly the gap not modelled. Passing is again "no violation at these bounds": one range, three
+servers, two generations.
+
 ## Simplifications
 
 `DataMove`: one DD at a time (no second, stale DD; the lock that fences it is not modelled); one chunk per transaction; destination
@@ -90,7 +104,7 @@ readiness is an atomic guard in the finish step, so the real wait-then-reverify 
 loses fetched data while assigned; each move id is requested once, so a livelock that depends on the DD re-requesting a cancelled move
 is not covered; checkpoints, bulk load, TSS and multi-region are omitted; the server-to-shard mapping is reduced to a boolean; a start
 that hits a conflict with no persisted data-move record aborts without a tombstone (the code's behaviour there is not verified).
-`FinishLock`: permit amounts above 1, cancellation, and the plan and commit steps are not modelled. `Admission` and `Starve` abstract the
+`Fencing`: the lock check and the write are one atomic step; other lock takers (the cluster controller, audits) are not modelled; move ids are distinct by construction and bounded; storage-side effects of a stale generation's requests are not modelled; one range, no exclusions. `FinishLock`: permit amounts above 1, cancellation, and the plan and commit steps are not modelled. `Admission` and `Starve` abstract the
 queue to slots and streams. `WatchLifecycle`: messages from the DD to a server are not queued; a drop is a pending step that may be
 applied after later registrations; notifications in flight are lost on a break; versions and other thresholds are not modelled.
 
