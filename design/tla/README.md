@@ -27,7 +27,7 @@ TLC binds a local port, which some sandboxes forbid. The module for `X.cfg` or `
 
 ## Verdicts
 
-Reproduced with `check.sh` on 2026-12-11 (TLC 2.19, one worker, 900 s limit per configuration). A configuration marked "demonstrates" is
+Reproduced with `check.sh` on 2026-12-10 (TLC 2.19, one worker, 900 s limit per configuration). A configuration marked "demonstrates" is
 expected to fail: it keeps a failure mode in view or acts as a negative control.
 
 | Configuration | Varies | Verdict |
