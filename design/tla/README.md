@@ -97,6 +97,30 @@ the same atomic step as the write. In the real DD that verification and the comm
 re-verify in the transaction), which is exactly the gap not modelled. Passing is again "no violation at these bounds": one range, three
 servers, two generations.
 
+## Conformance replay
+
+`conformance/conform.py LOG` replays a recorded log of the full-DD harness through the actions of `Reconciler.tla` with TLC. The harness
+(`DDFullHarness.cpp` on the repro branch, `DD_FULL_HARNESS_OPLOG=<file>`) records every event at its placement boundary: the initial
+owners, exclusions, the start of a move, destination fetch complete, finish, cleanup of a move record, and a kill of the DD. The converter
+maps a start to `Propose` then `Start` (or `Adopt` for a resumed move), fetch complete to `Fetch` for each new destination server, finish
+to `Finish`, a cleanup to `Cancel` and a kill to `Crash`; `Conform.tla` steps the spec's own actions in that order, so a step the
+specification does not allow leaves TLC with no successor and the position says which event. `Budget` is set to the most moves in flight in
+the log. `oplog-restart-mid-drain.jsonl` is a recorded log of `RestartMidDrain` (12 servers, 60 shards, one exclusion, two kills; the
+last run is cut off mid-drain); `python3 conform.py oplog-restart-mid-drain.jsonl` replays it.
+
+| Run (shard location format) | Result |
+|---|---|
+| Records of moves in flight, with or without the shard tracker | all 101 steps replay: exclusion, proposals, starts, fetches, finishes, two crashes, and the re-adoption of every move in flight at a kill |
+| Original format (a destination left on the shard), with or without the tracker | MISMATCH at the first resumed move: the spec has no step for it. After a kill the DD starts a move on a shard that has a persisted destination and picks a different one (19 of 19 resumed moves in each run; the old destination held no excluded server), so the work already done toward the old destination is dropped. The spec adopts the persisted move, or cancels it only if its target is down or excluded |
+| Neither (nothing records a move in flight) | skipped: a kill loses the move, which the model does not cover |
+
+The replay is a check that the spec is not contradicted by today's DD, not that the DD is correct: the first row says the spec's steps
+cover what the record-based format does at this size, the second row says today's original format does something the spec does not
+allow (or the spec is too strict: whether to re-plan a valid persisted move is a design question, not decided here). Two deletions from a
+log, a fetched event and a kill, are rejected at the expected steps. What the harness cannot show: multi-shard moves (merges) are not
+converted and are skipped, destinations are chosen by the real team collection over fake servers, nothing fails, and the budget in the
+spec is taken from the log and not from an independent bound.
+
 ## Simplifications
 
 `DataMove`: one DD at a time (no second, stale DD; the lock that fences it is not modelled); one chunk per transaction; destination
