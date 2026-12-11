@@ -59,7 +59,6 @@ expected to fail: it keeps a failure mode in view or acts as a negative control.
 | `WatchLifecycle_n3.cfg` | 3 cells | PASS (1,483,172 distinct states in an earlier run) |
 | `WatchLifecycle_nogen.cfg` | drops are not matched by registration generation | VIOLATED (`RegisteredWhenWatched`): demonstrates that a stale drop deletes a newer registration |
 | `WatchLifecycle_noimmediate.cfg` | no answer when a watch is registered on a range already over its maximum | VIOLATED (liveness): demonstrates that growth while unwatched is lost |
-
 | `RC.cfg` | all safeguards on; the policy proposes any set of servers, valid or not | PASS |
 | `RC_nocheckfetched.cfg` | finish does not require the targets to be up and hold the data | VIOLATED (`OwnersHaveData`): negative control |
 | `RC_removefirst.cfg` | replicas are removed when a move starts, not when it finishes | VIOLATED (`FloorHeld`, reported first; the data-loss window is the same step): negative control |
@@ -69,7 +68,7 @@ expected to fail: it keeps a failure mode in view or acts as a negative control.
 
 ## Reconciler
 
-The first six rows of the table above are about mechanisms of today's DD; these configurations are about the reconciler. `RC.cfg` passes
+The `RC` rows in the table above are about the reconciler; the rest are about mechanisms of today's DD. `RC.cfg` passes
 with a policy that may propose any set at all, which is the claim being tested: the core's validation, the add-before-remove order, the
 fetched check and the re-adoption after a crash keep the safety invariants and let the system converge, for any proposal. Each
 negative control removes exactly one safeguard and fails exactly where it should, which shows that the checks can fail.
