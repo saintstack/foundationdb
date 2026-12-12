@@ -7,14 +7,16 @@
    - Replace(r, o, n): a replica on an unhealthy server o is replaced by a usable server n that copies from a live holder.
    - AddReplica(r, n): a range with fewer than K replicas gets one more.
    - DropFailed(s): for a server the operator marked failed, every range loses s from its replica set in one lock-checked sequence
-     with no queue and no budget. A range whose replica set becomes empty is assigned, as an empty range, to a random healthy team
-     (the same team for every such range in the call); the data it had is no longer reachable. The only record is a trace.
+     with no queue and no budget. A range whose replica set becomes empty is assigned, as an empty range, to a random team (the same team
+     for every such range in the call); the data it had is no longer reachable. The range carries a persistent empty-range marker that a
+     later move overwrites, and the loss is traced; nothing records the range as lost. The model requires a healthy team of K servers; the
+     code prefers one but accepts any team with another server, which can be unhealthy or short.
    - RemoveStorageServer(s): clears the server's entries from the server list. The code requires that the server's serverKeys be
      all false in the same transaction.
 
    Switches. DrainCheck (TRUE in the code): RemoveStorageServer needs the server to own nothing. GuardLast (FALSE in the code):
    DropFailed refuses to run while the server is the last live holder of some range's data. RecordLoss (FALSE in the code): a
-   dropped range is persistently declared lost. The two FALSE settings are the design question; RM.cfg shows what the proposed
+   dropped range is durably declared lost, beyond the empty-range marker. The two FALSE settings are the design question; RM.cfg shows what the proposed
    settings buy and RM_today.cfg shows today's.
 
    Invariants: ListedIfOwner (nothing is a replica of a range after it has left the server list), OwnersHaveDataUnlessDeclared (every

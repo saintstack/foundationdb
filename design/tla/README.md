@@ -123,10 +123,15 @@ servers, two generations.
 code it follows (`removeKeysFromFailedServer`, `MoveKeys.cpp`, and the DD teardown that calls it) was read by the author; `RemoveStorageServer`
 is modelled from the review of the operations table and has not been rechecked. `RM_today.cfg` is today's behaviour, and it is not a model of
 a bug in the code: the drop of a range with no source is written on purpose (the code comment says "there could be data loss"). What the model
-shows is the cost: one failure plus one operator mistake destroys a copy that was live, and nothing persistent records the loss. The two
+shows is the cost: one failure plus one operator mistake destroys a copy that was live, and nothing records the range as lost (the range carries an empty-range marker that a later move overwrites). The two
 safeguards in `RM.cfg` (refuse to drop the last live copy; persist a lost-range record) are proposals, not code. The model does not cover
 in-flight moves, because the code runs the removal after the DD has torn down its queue, nor the page-by-page sequence, nor a DD that dies
-in the middle of it.
+in the middle of it. A second review of the model against the code also lists these differences: the code strips destination lists and promotes
+read-write destinations to sources before it drops a range; it handles move records and both shard formats; it removes one failed server per
+DD generation and needs the DD enabled; the team it assigns can be short or unhealthy where the model requires a healthy team of K; the
+remove step also clears locality, tag, TSS and quarantine entries and waits and retries when the server still owns keys; the model's removal
+requires an unhealthy server, a condition the code's tracker supplies and the removal function does not check. None of these makes a
+configuration contradict the code.
 
 ## Split and merge
 
@@ -146,7 +151,12 @@ replaces the status, and removing that exclusion later sets it to NONE. The wigg
 or a restart, makes it start the server again. The model has to represent that the drain takes long enough for an operator to change their
 mind; in a real cluster a drain takes minutes to hours. Two earlier runs of this model failed liveness for reasons that were in the model, not the
 code (a missing replacement recruit, then the last server being unremovable); they were fixed before the results above and the traces are
-in the journal of the wiki. The pause flag is a free variable: the health check's thresholds and hysteresis are not modelled.
+in the journal of the wiki. The pause flag is a free variable: the health check's thresholds and hysteresis are not modelled. A second review
+of the model against the code also lists what it leaves out: the health wait before a start, the rest gate and the age gate, the order of the
+wiggle-id writes (the id is persisted before the wiggler adopts it, and erased before it is forgotten), the filters applied when the persisted
+id is restored, the FAILED status, TSS handling and the stop signal; the model's own `wiggled` set, last-server guard and same-name recruit have no
+counterpart in the code, and it treats a pause and a finish as independent steps where the code lets the finish win a race. `WG_noops.cfg` says
+nothing about today's bug (it removes the operator actions); `WG.cfg` is a proposal, not the code.
 
 ## Proof
 
