@@ -77,6 +77,10 @@ expected to fail: it keeps a failure mode in view or acts as a negative control.
 | `RM_noguard.cfg` | no guard, record on | VIOLATED (`NoLiveDataDestroyed`): the record does not prevent destroying a live copy |
 | `RM_norecord.cfg` | guard on, no record | VIOLATED (`OwnersHaveDataUnlessDeclared`): a range whose copies were all dead is assigned to a new team as an empty range with nothing saying so |
 | `RM_nodraincheck.cfg` | a server can leave the server list while it still owns ranges | VIOLATED (`ListedIfOwner`): negative control |
+| `RM_idealteam.cfg` | as `RM.cfg`, but the dropped range may only go to a healthy team (and the drop is refused when there is none) | PASS: the idealized choice the first version of the model used; it is kinder than the code, and only because it refuses the drop in the degraded case |
+| `RM_team.cfg` | the code's team choice, invariant that a dropped range's team has a live server | VIOLATED (`EmptiedHasLiveOwner`): with fewer than K usable servers there is no healthy team, the fallback picks a team minus the failed server, and it can be a team whose only member is a dead, marked server (8 steps) |
+| `RM_team_ideal.cfg` | the same invariant with the idealized choice | PASS, vacuously: with no healthy team the drop does not happen |
+| `RM_team_live.cfg` | the code's team choice, liveness only | PASS: a range dropped onto a short or unhealthy team is repaired to K usable replicas whenever a live owner exists and enough servers remain |
 | `RM_live.cfg` | no failures or marks, up to 2 exclusions | PASS: `ExcludedRemoved`, an excluded server is eventually removed (or too few servers remain) |
 | `SMG.cfg` | all safeguards on | PASS |
 | `SMG_norequeue.cfg` | after a crash nothing re-queues a run with a persisted destination | VIOLATED (`DestCovered`): a half-started move leaves its destination behind, covered by no move |
@@ -119,7 +123,7 @@ servers, two generations.
 
 ## Removal
 
-`Removal.tla` is separate from `Reconciler.tla`, so the proof there is untouched; the move lifecycle is one atomic step per replica. The
+`Removal.tla` is separate from `Reconciler.tla`, so the proof there is untouched; the move lifecycle is one atomic step per replica. The team a dropped range is given follows `getRandomHealthyTeam` (`DDTeamCollection.cpp`, read by the author): a healthy team not containing the failed server if there is one; otherwise any team with another server, minus the failed server, so it can be short or unhealthy; otherwise nothing, and the code fails (the model refuses the step). A dropped range is repaired from its owners, which hold only the empty shard. The
 code it follows (`removeKeysFromFailedServer`, `MoveKeys.cpp`, and the DD teardown that calls it) was read by the author; `RemoveStorageServer`
 is modelled from the review of the operations table and has not been rechecked. `RM_today.cfg` is today's behaviour, and it is not a model of
 a bug in the code: the drop of a range with no source is written on purpose (the code comment says "there could be data loss"). What the model
@@ -128,7 +132,7 @@ safeguards in `RM.cfg` (refuse to drop the last live copy; persist a lost-range 
 in-flight moves, because the code runs the removal after the DD has torn down its queue, nor the page-by-page sequence, nor a DD that dies
 in the middle of it. A second review of the model against the code also lists these differences: the code strips destination lists and promotes
 read-write destinations to sources before it drops a range; it handles move records and both shard formats; it removes one failed server per
-DD generation and needs the DD enabled; the team it assigns can be short or unhealthy where the model requires a healthy team of K; the
+DD generation and needs the DD enabled; the team it assigns can be short or unhealthy (now modelled, see `RM_team.cfg`); the
 remove step also clears locality, tag, TSS and quarantine entries and waits and retries when the server still owns keys; the model's removal
 requires an unhealthy server, a condition the code's tracker supplies and the removal function does not check. None of these makes a
 configuration contradict the code.

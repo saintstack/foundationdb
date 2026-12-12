@@ -30,18 +30,21 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS
     Servers, Ranges, K, InitOwners,
     MaxFailures, MaxExcludes, MaxMarks,
-    DrainCheck, GuardLast, RecordLoss
+    DrainCheck, GuardLast, RecordLoss,
+    CodeTeamChoice      \* TRUE: the dropped range may go to a short or unhealthy team when no healthy team exists, as in the code
 
 ASSUME K \in Nat /\ K >= 1 /\ K <= Cardinality(Servers)
 ASSUME \A r \in Ranges : InitOwners[r] \subseteq Servers /\ Cardinality(InitOwners[r]) = K
 
-VARIABLES up, listed, excl, marked, owners, has, declared, failures, excludes, marks
-vars == <<up, listed, excl, marked, owners, has, declared, failures, excludes, marks>>
+VARIABLES up, listed, excl, marked, owners, has, declared, emptied, failures, excludes, marks
+vars == <<up, listed, excl, marked, owners, has, declared, emptied, failures, excludes, marks>>
 
 Usable(s) == listed[s] /\ up[s] /\ ~excl[s] /\ ~marked[s]
 UsableSet == {s \in Servers : Usable(s)}
 Unhealthy(s) == ~up[s] \/ excl[s] \/ marked[s]
 LiveData(r) == {s \in Servers : up[s] /\ has[s][r]}
+\* A range dropped as empty is copied from its owners, which hold the empty shard; real data is copied from a live holder.
+CanCopy(r) == LiveData(r) # {} \/ (emptied[r] /\ \E t \in owners[r] : up[t])
 
 \* has' for range r after adding data on the servers in `add` and removing it from those in `gone`.
 Assign(r, add, gone) ==
@@ -53,7 +56,7 @@ TypeOK ==
     /\ excl \in [Servers -> BOOLEAN] /\ marked \in [Servers -> BOOLEAN]
     /\ owners \in [Ranges -> SUBSET Servers]
     /\ has \in [Servers -> [Ranges -> BOOLEAN]]
-    /\ declared \in [Ranges -> BOOLEAN]
+    /\ declared \in [Ranges -> BOOLEAN] /\ emptied \in [Ranges -> BOOLEAN]
     /\ failures \in Nat /\ excludes \in Nat /\ marks \in Nat
 
 Init ==
@@ -61,7 +64,7 @@ Init ==
     /\ excl = [s \in Servers |-> FALSE] /\ marked = [s \in Servers |-> FALSE]
     /\ owners = InitOwners
     /\ has = [s \in Servers |-> [r \in Ranges |-> s \in InitOwners[r]]]
-    /\ declared = [r \in Ranges |-> FALSE]
+    /\ declared = [r \in Ranges |-> FALSE] /\ emptied = [r \in Ranges |-> FALSE]
     /\ failures = 0 /\ excludes = 0 /\ marks = 0
 
 \* ---- The environment and the operator ----
@@ -69,48 +72,59 @@ Init ==
 Fail(s) ==
     /\ up[s] /\ failures < MaxFailures
     /\ up' = [up EXCEPT ![s] = FALSE] /\ failures' = failures + 1
-    /\ UNCHANGED <<listed, excl, marked, owners, has, declared, excludes, marks>>
+    /\ UNCHANGED <<listed, excl, marked, owners, has, declared, emptied, excludes, marks>>
 
 Exclude(s) ==
     /\ listed[s] /\ ~excl[s] /\ excludes < MaxExcludes
     /\ excl' = [excl EXCEPT ![s] = TRUE] /\ excludes' = excludes + 1
-    /\ UNCHANGED <<up, listed, marked, owners, has, declared, failures, marks>>
+    /\ UNCHANGED <<up, listed, marked, owners, has, declared, emptied, failures, marks>>
 
 \* The operator declares the server failed, whether or not it is actually down.
 MarkFailed(s) ==
     /\ listed[s] /\ ~marked[s] /\ marks < MaxMarks
     /\ marked' = [marked EXCEPT ![s] = TRUE] /\ marks' = marks + 1
-    /\ UNCHANGED <<up, listed, excl, owners, has, declared, failures, excludes>>
+    /\ UNCHANGED <<up, listed, excl, owners, has, declared, emptied, failures, excludes>>
 
 \* ---- The controller ----
 
 Replace(r, o, n) ==
-    /\ o \in owners[r] /\ Unhealthy(o) /\ n \notin owners[r] /\ Usable(n) /\ LiveData(r) # {}
+    /\ o \in owners[r] /\ Unhealthy(o) /\ n \notin owners[r] /\ Usable(n) /\ CanCopy(r)
     /\ owners' = [owners EXCEPT ![r] = (owners[r] \ {o}) \cup {n}]
-    /\ has' = Assign(r, {n}, {o})
-    /\ UNCHANGED <<up, listed, excl, marked, declared, failures, excludes, marks>>
+    /\ has' = Assign(r, IF LiveData(r) # {} THEN {n} ELSE {}, {o})
+    /\ UNCHANGED <<up, listed, excl, marked, declared, emptied, failures, excludes, marks>>
 
 AddReplica(r, n) ==
-    /\ Cardinality(owners[r]) < K /\ n \notin owners[r] /\ Usable(n) /\ LiveData(r) # {}
+    /\ Cardinality(owners[r]) < K /\ n \notin owners[r] /\ Usable(n) /\ CanCopy(r)
     /\ owners' = [owners EXCEPT ![r] = owners[r] \cup {n}]
-    /\ has' = Assign(r, {n}, {})
-    /\ UNCHANGED <<up, listed, excl, marked, declared, failures, excludes, marks>>
+    /\ has' = Assign(r, IF LiveData(r) # {} THEN {n} ELSE {}, {})
+    /\ UNCHANGED <<up, listed, excl, marked, declared, emptied, failures, excludes, marks>>
 
 HealthyTeam(T) == T \subseteq UsableSet /\ Cardinality(T) = K
 Dropped(s) == {q \in Ranges : owners[q] = {s}}
 
+\* The team a dropped range is given: a healthy team if there is one; otherwise, as in the code, a team with at least one server besides s, minus s;
+\* otherwise none, and the code fails.
+TeamChoices(s) ==
+    IF \E T \in SUBSET Servers : HealthyTeam(T)
+    THEN {T \in SUBSET Servers : HealthyTeam(T)}
+    ELSE IF CodeTeamChoice
+         THEN {T \in SUBSET {t \in Servers : listed[t] /\ t # s} :
+                 T # {} /\ (Cardinality(T) = K \/ Cardinality(T) = K - 1)}
+         ELSE {}
+
 CanDrop(s) ==
     /\ marked[s] /\ listed[s]
     /\ (GuardLast => \A r \in Ranges : LiveData(r) = {} \/ LiveData(r) \ {s} # {})
-    /\ (Dropped(s) # {} => \E T \in SUBSET Servers : HealthyTeam(T))
+    /\ (Dropped(s) # {} => TeamChoices(s) # {})
 
 DropFailed(s) ==
     /\ CanDrop(s)
     /\ \E T \in SUBSET Servers :
-         /\ (Dropped(s) # {} => HealthyTeam(T))
+         /\ (Dropped(s) # {} => T \in TeamChoices(s)) /\ (Dropped(s) = {} => T = {})
          /\ owners' = [q \in Ranges |-> IF q \in Dropped(s) THEN T ELSE owners[q] \ {s}]
          /\ has' = [t \in Servers |-> [q \in Ranges |-> IF t = s THEN FALSE ELSE has[t][q]]]
          /\ declared' = [q \in Ranges |-> declared[q] \/ (RecordLoss /\ q \in Dropped(s))]
+         /\ emptied' = [q \in Ranges |-> emptied[q] \/ q \in Dropped(s)]
     /\ UNCHANGED <<up, listed, excl, marked, failures, excludes, marks>>
 
 CanRemove(s) == listed[s] /\ Unhealthy(s) /\ (DrainCheck => \A r \in Ranges : s \notin owners[r])
@@ -119,7 +133,7 @@ RemoveStorageServer(s) ==
     /\ CanRemove(s)
     /\ listed' = [listed EXCEPT ![s] = FALSE]
     /\ has' = [t \in Servers |-> [q \in Ranges |-> IF t = s THEN FALSE ELSE has[t][q]]]
-    /\ UNCHANGED <<up, excl, marked, owners, declared, failures, excludes, marks>>
+    /\ UNCHANGED <<up, excl, marked, owners, declared, emptied, failures, excludes, marks>>
 
 Next ==
     \/ \E s \in Servers : Fail(s) \/ Exclude(s) \/ MarkFailed(s) \/ DropFailed(s) \/ RemoveStorageServer(s)
@@ -142,6 +156,11 @@ NoLiveDataDestroyed ==
     [][(\A s \in Servers : up'[s] = up[s]) => \A r \in Ranges : LiveData(r) # {} => (LiveData(r))' # {}]_vars
 
 Enough == Cardinality(UsableSet) >= K
+
+\* A range dropped as empty is on a team with a live server, and its owners are eventually K usable servers.
+EmptiedHasLiveOwner == \A r \in Ranges : emptied[r] => \E t \in owners[r] : up[t]
+DroppedRangeRecovers == \A r \in Ranges : emptied[r] ~> (Cardinality(owners[r] \cap UsableSet) >= K \/ ~Enough \/ ~\E t \in owners[r] : up[t])
+
 ExcludedRemoved == \A s \in Servers : excl[s] ~> (~listed[s] \/ ~Enough)
 
 =============================================================================
