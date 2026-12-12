@@ -28,6 +28,7 @@ TLC binds a local port, which some sandboxes forbid. The module for `X.cfg` or `
 | `Reconciler` (instantiated by `RC`) | The reconciler core: observed placement and move records, a nondeterministic policy proposal per range, controller steps (start, fetch, finish, cancel, adopt after a crash), and an environment of server failures, exclusions, DD crashes and policy changes, with a progress potential for exclusions (I4). 3 servers, 2 ranges, 2 replicas each, budget 1, at most 1 failure, 1 exclusion, 1 crash and 2 proposals. | `DataAvailable`, `OwnersHaveData`, `FloorHeld`, `BudgetHeld`, `QuietWhenConverged`, `DoneMeansEmpty`, `NoSilentStall`; action property `PotentialOnlyRisesByEnvironment`; liveness `EventuallyConverged`, `ExclusionSettles` |
 | `Removal` (instantiated by `RM`) | Removing a server: drain then remove, and the failed-server path that strips a server from every range without moving data, with a persisted lost-range record and a last-copy guard as switches. 4 servers, 2 ranges, 2 replicas, at most 1 failure, 1 exclusion and 2 operator marks. | `ListedIfOwner`, `OwnersHaveDataUnlessDeclared`; action property `NoLiveDataDestroyed`; liveness `ExcludedRemoved` |
 | `SplitMerge` (instantiated by `SMG`) | Split and merge as the DD does them today: in-memory boundaries that write nothing persistent, a relocation of a run of atoms done chunk by chunk (write the destination, fetch, make it the replica set), and a DD crash that loses the in-memory boundaries and re-queues runs with a persisted destination. 4 servers, 3 atoms, 2 replicas, at most 2 split or merge operations, 2 moves, 1 crash and 1 failure. | `SrcHasData`, `FloorHeld`, `DataAvailable`, `DestCovered`; liveness `EventuallyClean` |
+| `Wiggle` (instantiated by `WG`) | The control state machine of the perpetual storage wiggle (`DDTeamCollection.cpp`): the wiggled server, the future it waits on, the pause flag, the in-memory status of each server (none, wiggling, excluded), against operator exclusions and inclusions, health pauses and DD restarts; replacement recruitment. 3 servers, at most 2 operator actions, 3 pause toggles and 1 restart. | `ArmedImpliesDraining`; liveness `WiggleCompletes` |
 | `Fencing` (instantiated by `FN`) | A stale data distributor and the lock that fences it: two DD generations, the old one left alive as a zombie, each with an in-memory plan of the move it is driving; two switchable safeguards, the lock check (`Fence`) and the persisted-move identity check (`MatchMove`). 3 servers, 1 range, 2 replicas, 2 generations, at most 1 death, 1 failure, 2 proposals and 3 moves. | `DataAvailable`, `OwnersHaveData`, `FloorHeld`, `BudgetHeld`, `NoStaleWrites`; liveness `EventuallyConverged` (assuming the lock holder stays alive) |
 
 ## Verdicts
@@ -82,6 +83,10 @@ expected to fail: it keeps a failure mode in view or acts as a negative control.
 | `SMG_nocheckfetched.cfg` | a chunk finishes without waiting for the destination to hold the data | VIOLATED (`SrcHasData`): negative control |
 | `SMG_witness.cfg` | invariant that every in-memory boundary is persisted | VIOLATED (`MemBoundariesPersisted`): witness, a split exists in memory before anything persistent shows it |
 | `SMG_live.cfg` | no failures | PASS: `EventuallyClean`, every destination is eventually cleared |
+| `WG.cfg` | an operator inclusion of the wiggled server puts it back to WIGGLING (proposed) | PASS |
+| `WG_today.cfg` | today's behaviour: an inclusion sets the status to NONE | VIOLATED (`ArmedImpliesDraining`): the server is wiggled, the operator excludes it (status overwritten) and includes it again (status NONE), and the wiggler waits on a server nothing is draining |
+| `WG_today_live.cfg` | today's behaviour, liveness only | VIOLATED (`WiggleCompletes`): the same 6-step scenario, with the pause flag off and the operator quiet, never ends |
+| `WG_noops.cfg` | today's behaviour with no operator actions | PASS: the wiggler alone, with pauses and a restart, always finishes |
 | `RC_noreplan.cfg` | a valid persisted move is never replaced: it finishes to its old target even if the policy now wants another | PASS: replanning is allowed by `RC.cfg`, not needed for safety or convergence |
 | `RC_replan_witness.cfg` | invariant that no replan is ever enabled | VIOLATED (`NoReplanEnabled`): a reachability witness, shows `RC.cfg` does exercise `ReplanMove` |
 | `FN.cfg` | lock check and move identity check both on | PASS |
@@ -131,6 +136,17 @@ only a destination on the shard. Its result is mostly a negative one, which is t
 so everything persistent about them is the move; the model adds only what a move over a run of chunks and a lost in-memory boundary can break.
 Bounds are small (3 atoms) and a pass is "no violation within them". A real merge may also replace relocations already queued over its parts, and
 the model has one job at a time, so it does not exercise that.
+
+## Wiggle
+
+`Wiggle.tla` follows `perpetualStorageWiggler`, `excludeStorageServersForWiggle`, `includeStorageServersForWiggle` and `trackExcludedServers`
+in `DDTeamCollection.cpp`, which the author read. The exclusion tracker leaves a WIGGLING address alone when an exclusion key goes away
+(lines 2316-2323) but its second loop sets EXCLUDED on every excluded address (2325-2329), so an exclusion arriving while a server is wiggled
+replaces the status, and removing that exclusion later sets it to NONE. The wiggler is still waiting on `onRemoved` for that server. A pause,
+or a restart, makes it start the server again. The model has to represent that the drain takes long enough for an operator to change their
+mind; in a real cluster a drain takes minutes to hours. Two earlier runs of this model failed liveness for reasons that were in the model, not the
+code (a missing replacement recruit, then the last server being unremovable); they were fixed before the results above and the traces are
+in the journal of the wiki. The pause flag is a free variable: the health check's thresholds and hysteresis are not modelled.
 
 ## Proof
 
