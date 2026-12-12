@@ -26,6 +26,7 @@ TLC binds a local port, which some sandboxes forbid. The module for `X.cfg` or `
 | `Starve` | Whether a restored (persisted) move can starve behind higher-priority work on one source server | `WithinCap`, `WithinCapPlusRestored`, `WithinCapPlusBudget`; liveness `RestoredLaunches`, `AllRestoredDone` |
 | `WatchLifecycle` | Registration, break, move, split and merge of size watches in a push design for the shard tracker | `RegisteredWhenWatched`, `WatchOnOwner`, `RowsTile`; liveness `EventuallyHandled` |
 | `Reconciler` (instantiated by `RC`) | The reconciler core: observed placement and move records, a nondeterministic policy proposal per range, controller steps (start, fetch, finish, cancel, adopt after a crash), and an environment of server failures, exclusions, DD crashes and policy changes, with a progress potential for exclusions (I4). 3 servers, 2 ranges, 2 replicas each, budget 1, at most 1 failure, 1 exclusion, 1 crash and 2 proposals. | `DataAvailable`, `OwnersHaveData`, `FloorHeld`, `BudgetHeld`, `QuietWhenConverged`, `DoneMeansEmpty`, `NoSilentStall`; action property `PotentialOnlyRisesByEnvironment`; liveness `EventuallyConverged`, `ExclusionSettles` |
+| `Removal` (instantiated by `RM`) | Removing a server: drain then remove, and the failed-server path that strips a server from every range without moving data, with a persisted lost-range record and a last-copy guard as switches. 4 servers, 2 ranges, 2 replicas, at most 1 failure, 1 exclusion and 2 operator marks. | `ListedIfOwner`, `OwnersHaveDataUnlessDeclared`; action property `NoLiveDataDestroyed`; liveness `ExcludedRemoved` |
 | `Fencing` (instantiated by `FN`) | A stale data distributor and the lock that fences it: two DD generations, the old one left alive as a zombie, each with an in-memory plan of the move it is driving; two switchable safeguards, the lock check (`Fence`) and the persisted-move identity check (`MatchMove`). 3 servers, 1 range, 2 replicas, 2 generations, at most 1 death, 1 failure, 2 proposals and 3 moves. | `DataAvailable`, `OwnersHaveData`, `FloorHeld`, `BudgetHeld`, `NoStaleWrites`; liveness `EventuallyConverged` (assuming the lock holder stays alive) |
 
 ## Verdicts
@@ -69,6 +70,12 @@ expected to fail: it keeps a failure mode in view or acts as a negative control.
 | `RC_norecheckexcluded.cfg` | a move may finish onto a server excluded after the move started | VIOLATED (`PotentialOnlyRisesByEnvironment`): negative control, a controller step raised the exclusion potential |
 | `RC_norepair_silent.cfg` | the policy never corrects an invalid proposal and the core reports no blocked reason | VIOLATED (`NoSilentStall`): an exclusion that cannot progress and says nothing |
 | `RC_norepair_reported.cfg` | the policy never corrects an invalid proposal, but the core reports the reason | VIOLATED (temporal property `ExclusionSettles`): reporting is not progress; the contract is progress or a reported block, and this run has the block but the exclusion never completes, which is what the report is for |
+| `RM.cfg` | drained check, last-copy guard and a persisted lost-range record all on | PASS |
+| `RM_today.cfg` | today's behaviour: drained check on, no guard, no record | VIOLATED (`NoLiveDataDestroyed`): a server fails, the operator marks the other live replica of its range failed, and the failed-server removal drops the only live copy (4 states) |
+| `RM_noguard.cfg` | no guard, record on | VIOLATED (`NoLiveDataDestroyed`): the record does not prevent destroying a live copy |
+| `RM_norecord.cfg` | guard on, no record | VIOLATED (`OwnersHaveDataUnlessDeclared`): a range whose copies were all dead is assigned to a new team as an empty range with nothing saying so |
+| `RM_nodraincheck.cfg` | a server can leave the server list while it still owns ranges | VIOLATED (`ListedIfOwner`): negative control |
+| `RM_live.cfg` | no failures or marks, up to 2 exclusions | PASS: `ExcludedRemoved`, an excluded server is eventually removed (or too few servers remain) |
 | `RC_noreplan.cfg` | a valid persisted move is never replaced: it finishes to its old target even if the policy now wants another | PASS: replanning is allowed by `RC.cfg`, not needed for safety or convergence |
 | `RC_replan_witness.cfg` | invariant that no replan is ever enabled | VIOLATED (`NoReplanEnabled`): a reachability witness, shows `RC.cfg` does exercise `ReplanMove` |
 | `FN.cfg` | lock check and move identity check both on | PASS |
@@ -98,6 +105,17 @@ lost move record and a stuck controller, not lost data, and the data stays safe 
 the same atomic step as the write. In the real DD that verification and the commit are separate steps (wait for the destination, then
 re-verify in the transaction), which is exactly the gap not modelled. Passing is again "no violation at these bounds": one range, three
 servers, two generations.
+
+## Removal
+
+`Removal.tla` is separate from `Reconciler.tla`, so the proof there is untouched; the move lifecycle is one atomic step per replica. The
+code it follows (`removeKeysFromFailedServer`, `MoveKeys.cpp`, and the DD teardown that calls it) was read by the author; `RemoveStorageServer`
+is modelled from the review of the operations table and has not been rechecked. `RM_today.cfg` is today's behaviour, and it is not a model of
+a bug in the code: the drop of a range with no source is written on purpose (the code comment says "there could be data loss"). What the model
+shows is the cost: one failure plus one operator mistake destroys a copy that was live, and nothing persistent records the loss. The two
+safeguards in `RM.cfg` (refuse to drop the last live copy; persist a lost-range record) are proposals, not code. The model does not cover
+in-flight moves, because the code runs the removal after the DD has torn down its queue, nor the page-by-page sequence, nor a DD that dies
+in the middle of it.
 
 ## Proof
 

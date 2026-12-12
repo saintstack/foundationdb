@@ -103,7 +103,9 @@ objects (moves and exclusions) are persisted, as data moves already are. `(propo
 
 The reconciler's behaviour is the set of operations it may perform. Each is one transaction on the system keyspace, or a short
 sequence of fenced ones, and each must name what it requires and what it may not break. This table is the catalogue to review; it is a
-draft, and the effect columns state the intent, not a checked reading of the code, except where marked.
+draft, and the effect columns state the intent, not a checked reading of the code, except where marked: `(code)` means the author read it at the
+code commit this document is based on; `(review)` means an independent review of this table against the code reported it and the author has not
+rechecked it. An unmarked cell is intent.
 
 | Operation | Trigger (observed differs from desired) | Effect | Must preserve |
 |---|---|---|---|
@@ -113,7 +115,9 @@ draft, and the effect columns state the intent, not a checked reading of the cod
 | ResumeMove | the DD starts and finds a persisted move | validate it against the current keys; re-adopt into the queue or cancel it | I1, I3, no silent drop |
 | Split | a range's size or write bandwidth passes its maximum | change range boundaries; in the existing DD each new piece is then relocated to the same team, which moves no data | I1 |
 | Merge | adjacent ranges are small and quiet and share a team | change range boundaries | I1 |
-| Exclude / Include | operator intent | change the server spec; the reconciler then emits StartMove for its ranges | I4 |
+| Exclude / Include | operator intent (the exclusion keys are written outside the DD), and server health or configuration: failure, wrong data centre, wrong store type, version lag `(review)` | the DD writes no exclusion key `(code)`. Its in-memory server tracker marks the server undesired and the team tracker emits relocations of its shards, at a higher priority if a team holds a failed server `(review)`; the exclusion is finished by RemoveStorageServer | I4 as a contract to build: today nothing bounds how long a drain waits `(review)` |
+| FailedServerRemoveKeys | the operator marks an address failed; the DD tears down its team collections and runs this once | per page of keys, one lock-checked transaction strips the server from every range's source and destination lists and clears its server keys, with no queue and no budget; a range whose source list becomes empty (after trying read-write destination servers) is assigned, as an empty range, to one random healthy team chosen for the call, and any move record on it is cleared or marked Deleting; the only record of a loss is a trace `(code)` | I1 is not preserved today: a live last copy can be dropped (`Removal.tla`, `RM_today.cfg`); a guard and a persisted lost-range record are checked in `RM.cfg` |
+| RemoveStorageServer | an unhealthy server (excluded, failed or undesired) whose server keys are all false, polled once a second `(review)` | one lock-checked transaction clears the server's entries in the server list, tag and metadata keys `(review)` | M3: only an owner-less server; I1, I2 |
 | Wiggle | operator intent | rotate servers through exclusion at a bounded rate | I4, I5 |
 
 `(code)` for the move rows: a shard-encoded move is committed in chunks, each chunk one transaction that writes the shard's destination,
@@ -122,7 +126,8 @@ committing.
 
 ### Invariants
 
-- **I1.** A range never has zero live replicas that hold the latest data, unless it is explicitly declared lost.
+- **I1.** A range never has zero live replicas that hold the latest data, unless it is explicitly declared lost. Today's FailedServerRemoveKeys
+  does not keep it, and "declared lost" has no persistent form: the drop is a trace only `(code)`.
 - **I2.** The last replica is never removed before its replacement is durable.
 - **I3.** A move has exactly one owner, fenced by its id.
 - **I4 (progress).** For every exclusion, its potential decreases within a bound, or a Blocked condition with a reason is set within a
@@ -265,6 +270,7 @@ must reproduce on the existing DD and pass on the new one `(proposed for the rep
 | TLA+ models in `design/tla/`: data move, cancel and restart across DD crashes (3 servers, 3 moves, 2 chunks); queue admission; finish-stage lock order; starvation of a restored move; size-watch lifecycle | model-checked at those small bounds, with a verdict per configuration reproducible by `check.sh`; they model today's mechanisms, not the reconciler |
 | A first specification of the reconciler core (`design/tla/Reconciler.tla`: policy proposals, start, fetch, finish, cancel, replan and re-adoption of a move, and exclusion progress I4, under failures, exclusions and DD crashes) | model-checked at 3 servers, 2 ranges, 1 failure, 1 exclusion, 1 crash, 2 proposals: safety invariants, exclusion progress (a potential only the environment raises, completion means empty, no silent stall) and settling hold; each of eight negative controls fails as intended. Covers start, finish, cancel, resume and exclusion only |
 | A specification of a stale second DD and the lock that fences it (`design/tla/Fencing.tla`) | model-checked at 3 servers, 1 range, 2 DD generations: the lock check and the move-identity check each suffice alone, and with neither a zombie wipes a newer move record and the controller gets stuck (data stays safe only because Finish re-verifies atomically in the model) |
+| A specification of server removal: drain then remove, and the failed-server path (`design/tla/Removal.tla`) | model-checked at 4 servers, 2 ranges, 1 failure, 1 exclusion, 2 operator marks: with a guard that refuses to drop the last live copy and a persisted lost-range record the safety properties hold; today's behaviour (neither) loses a live copy after one failure and one mark of the live replica; removing a server without the drained check leaves it as an owner. Exclusions drain and complete when no failure or mark occurs |
 | A conformance replay of harness op logs through `Reconciler.tla` (`design/tla/conformance`) | both move formats replay in full (101 and 97 steps, two crashes): the record-based one adopts every move in flight, the original format replaces a valid persisted destination after a restart, which the spec now allows as `ReplanMove` (design: restart is re-planning). Merges are not converted |
 | A TLAPS proof of the core safety invariants (`design/tla/ReconcilerProof.tla`) | proved for every size and bound (253 obligations): `OwnersHaveData`, `FloorHeld`, `BudgetHeld`, `DataAvailable`, given validation, the fetched check, add-before-remove and fewer failures than replicas. Liveness and the exclusion properties are model-checked only |
 | Specification of split, merge and wiggle; the operations catalogue review; liveness proofs; controllers; partitioning; budget ledger | not started |
