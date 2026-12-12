@@ -27,6 +27,7 @@ TLC binds a local port, which some sandboxes forbid. The module for `X.cfg` or `
 | `WatchLifecycle` | Registration, break, move, split and merge of size watches in a push design for the shard tracker | `RegisteredWhenWatched`, `WatchOnOwner`, `RowsTile`; liveness `EventuallyHandled` |
 | `Reconciler` (instantiated by `RC`) | The reconciler core: observed placement and move records, a nondeterministic policy proposal per range, controller steps (start, fetch, finish, cancel, adopt after a crash), and an environment of server failures, exclusions, DD crashes and policy changes, with a progress potential for exclusions (I4). 3 servers, 2 ranges, 2 replicas each, budget 1, at most 1 failure, 1 exclusion, 1 crash and 2 proposals. | `DataAvailable`, `OwnersHaveData`, `FloorHeld`, `BudgetHeld`, `QuietWhenConverged`, `DoneMeansEmpty`, `NoSilentStall`; action property `PotentialOnlyRisesByEnvironment`; liveness `EventuallyConverged`, `ExclusionSettles` |
 | `Removal` (instantiated by `RM`) | Removing a server: drain then remove, and the failed-server path that strips a server from every range without moving data, with a persisted lost-range record and a last-copy guard as switches. 4 servers, 2 ranges, 2 replicas, at most 1 failure, 1 exclusion and 2 operator marks. | `ListedIfOwner`, `OwnersHaveDataUnlessDeclared`; action property `NoLiveDataDestroyed`; liveness `ExcludedRemoved` |
+| `SplitMerge` (instantiated by `SMG`) | Split and merge as the DD does them today: in-memory boundaries that write nothing persistent, a relocation of a run of atoms done chunk by chunk (write the destination, fetch, make it the replica set), and a DD crash that loses the in-memory boundaries and re-queues runs with a persisted destination. 4 servers, 3 atoms, 2 replicas, at most 2 split or merge operations, 2 moves, 1 crash and 1 failure. | `SrcHasData`, `FloorHeld`, `DataAvailable`, `DestCovered`; liveness `EventuallyClean` |
 | `Fencing` (instantiated by `FN`) | A stale data distributor and the lock that fences it: two DD generations, the old one left alive as a zombie, each with an in-memory plan of the move it is driving; two switchable safeguards, the lock check (`Fence`) and the persisted-move identity check (`MatchMove`). 3 servers, 1 range, 2 replicas, 2 generations, at most 1 death, 1 failure, 2 proposals and 3 moves. | `DataAvailable`, `OwnersHaveData`, `FloorHeld`, `BudgetHeld`, `NoStaleWrites`; liveness `EventuallyConverged` (assuming the lock holder stays alive) |
 
 ## Verdicts
@@ -76,6 +77,11 @@ expected to fail: it keeps a failure mode in view or acts as a negative control.
 | `RM_norecord.cfg` | guard on, no record | VIOLATED (`OwnersHaveDataUnlessDeclared`): a range whose copies were all dead is assigned to a new team as an empty range with nothing saying so |
 | `RM_nodraincheck.cfg` | a server can leave the server list while it still owns ranges | VIOLATED (`ListedIfOwner`): negative control |
 | `RM_live.cfg` | no failures or marks, up to 2 exclusions | PASS: `ExcludedRemoved`, an excluded server is eventually removed (or too few servers remain) |
+| `SMG.cfg` | all safeguards on | PASS |
+| `SMG_norequeue.cfg` | after a crash nothing re-queues a run with a persisted destination | VIOLATED (`DestCovered`): a half-started move leaves its destination behind, covered by no move |
+| `SMG_nocheckfetched.cfg` | a chunk finishes without waiting for the destination to hold the data | VIOLATED (`SrcHasData`): negative control |
+| `SMG_witness.cfg` | invariant that every in-memory boundary is persisted | VIOLATED (`MemBoundariesPersisted`): witness, a split exists in memory before anything persistent shows it |
+| `SMG_live.cfg` | no failures | PASS: `EventuallyClean`, every destination is eventually cleared |
 | `RC_noreplan.cfg` | a valid persisted move is never replaced: it finishes to its old target even if the policy now wants another | PASS: replanning is allowed by `RC.cfg`, not needed for safety or convergence |
 | `RC_replan_witness.cfg` | invariant that no replan is ever enabled | VIOLATED (`NoReplanEnabled`): a reachability witness, shows `RC.cfg` does exercise `ReplanMove` |
 | `FN.cfg` | lock check and move identity check both on | PASS |
@@ -116,6 +122,15 @@ shows is the cost: one failure plus one operator mistake destroys a copy that wa
 safeguards in `RM.cfg` (refuse to drop the last live copy; persist a lost-range record) are proposals, not code. The model does not cover
 in-flight moves, because the code runs the removal after the DD has torn down its queue, nor the page-by-page sequence, nor a DD that dies
 in the middle of it.
+
+## Split and merge
+
+`SplitMerge.tla` follows the code read by the author for the in-memory side (the tracker sends one relocation per child except a random one, and the
+relocation wants new servers) and the review of the operations table for the rest. It is a model of the original format, where a move in flight is
+only a destination on the shard. Its result is mostly a negative one, which is the point: split and merge have no persistent operation of their own,
+so everything persistent about them is the move; the model adds only what a move over a run of chunks and a lost in-memory boundary can break.
+Bounds are small (3 atoms) and a pass is "no violation within them". A real merge may also replace relocations already queued over its parts, and
+the model has one job at a time, so it does not exercise that.
 
 ## Proof
 
