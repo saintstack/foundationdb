@@ -92,11 +92,13 @@ expected to fail: it keeps a failure mode in view or acts as a negative control.
 | `WG.cfg` | an operator inclusion of the wiggled server puts it back to WIGGLING (proposed) | PASS |
 | `WG_today.cfg` | today's behaviour: an inclusion sets the status to NONE | VIOLATED (`ArmedImpliesDraining`): the server is wiggled, the operator excludes it (status overwritten) and includes it again (status NONE), and the wiggler waits on a server nothing is draining |
 | `WG_today_live.cfg` | today's behaviour, liveness only | VIOLATED (`WiggleCompletes`): the same 6-step scenario, with the pause flag off and the operator quiet, never ends |
+| `WG_ops4.cfg` | the proposed fix with up to four operator actions | PASS: the shared operator budget of two explored only one exclude and include pair |
+| `WG_today_live_ops4.cfg` | today's behaviour, liveness only, four operator actions | VIOLATED (`WiggleCompletes`), as with two |
 | `WG_noops.cfg` | today's behaviour with no operator actions | PASS: the wiggler alone, with pauses and a restart, always finishes |
 | `SMV.cfg` | all safeguards on | PASS |
 | `SMV_nocancelhealth.cfg` | the queue never cancels a move whose destination is unhealthy | VIOLATED (liveness `EventuallyClean`): a destination fails after its chunk is written and finish, which has no retry cap, waits for it for ever |
 | `SMV_norecoverclean.cfg` | recovery does not finish the cleanup of a Deleting record | VIOLATED (`DestCovered`): a crash between two cleanup passes leaves a destination no job or cleanup owns |
-| `SMV_redirect.cfg` | a retried start may use a different destination under the same move id | VIOLATED (liveness): the record's destination set is the union and no atom's destination equals it, so finish cannot pass its re-verify; the code's retry loop does reuse the move id, but reaching the state needs an earlier chunk's destination to be unlisted, which only failed-server removal does, and that restarts the DD |
+| `SMV_redirect.cfg` | a retried start may use a different destination under the same move id | VIOLATED (liveness): the record's destination set is the union and no atom's destination equals it, so finish cannot pass its re-verify; with the default settings the code's retry loop reuses the move id, but reaching the state needs an earlier chunk's destination to be unlisted, which only failed-server removal does, and that restarts the DD; with the experimental physical-shard knob on (off by default) a retry gets a new id, a different situation that the model excludes |
 | `SMVS.cfg` | all safeguards on | PASS |
 | `SMVS_nocancelhealth.cfg` | the queue never cancels a move to an unhealthy destination | VIOLATED (liveness `EventuallyClean`): as in `SMV_nocancelhealth.cfg`; the trace was not read for this configuration |
 | `SMVS_norecoverclean.cfg` | recovery does not finish the cleanup of a Deleting record | VIOLATED (`DestCovered`) |
@@ -107,7 +109,8 @@ expected to fail: it keeps a failure mode in view or acts as a negative control.
 | `FN_nofence.cfg` | move identity check only | PASS: the identity check alone keeps a zombie from damaging a newer move |
 | `FN_nomatch.cfg` | lock check only | PASS: the lock alone suffices too |
 | `FN_neither.cfg` | neither | VIOLATED (`NoStaleWrites`): a zombie finishes or cancels a move that has since been replaced, wiping the newer move record |
-| `FN_neither_nowitness.cfg` | neither, without the `NoStaleWrites` witness | VIOLATED (liveness `EventuallyConverged`): the data-safety invariants still hold, because Finish re-checks live state atomically; what is lost is progress |
+| `FN_neither_nowitness.cfg` | neither, without the `NoStaleWrites` witness, at `MaxMoves = 3` | VIOLATED (liveness `EventuallyConverged`), but this is an artefact of the move bound: two stale cancels use up the three move ids, so no further move can start (the trace ends with `starts = 3`). Retracted as evidence of lost progress |
+| `FN_neither_nowitness_m6.cfg` | the same at `MaxMoves = 6` | PASS: with neither safeguard the stale writes happen (`FN_neither`) but the system still converges and data stays safe, in this model |
 
 ## Reconciler
 
@@ -125,9 +128,10 @@ three servers, two ranges, one failure, one exclusion, one crash, two proposals.
 
 ## Fencing
 
-The `FN` rows show what the lock is worth in the model, not that the lock is needed: either safeguard alone passes, neither fails. The failure is a
-lost move record and a stuck controller, not lost data, and the data stays safe only because the model's Finish re-verifies the targets in
-the same atomic step as the write. In the real DD that verification and the commit are separate steps (wait for the destination, then
+The `FN` rows show what the lock is worth in the model, not that the lock is needed: either safeguard alone passes, and with neither the only
+failure is that a stale write happens (`NoStaleWrites`): a move record is finished or cancelled by a generation that no longer owns it. An earlier
+version of this section said the controller also gets stuck; that came from the move bound and is retracted (`FN_neither_nowitness_m6.cfg`).
+Data stays safe only because the model's Finish re-verifies the targets in the same atomic step as the write. In the real DD that verification and the commit are separate steps (wait for the destination, then
 re-verify in the transaction), which is exactly the gap not modelled. Passing is again "no violation at these bounds": one range, three
 servers, two generations.
 
@@ -147,7 +151,10 @@ remove step also clears locality, tag, TSS and quarantine entries and waits and 
 requires an unhealthy server, a condition the code's tracker supplies and the removal function does not check. A third review adds: an empty team makes the code fail in the middle of a page (an internal error that aborts the teardown, not just a
 step that is not enabled); the team's "healthy" flag is a cached one that may be stale at teardown; the model picks from any K-subset or (K-1)-subset of
 listed servers where the code picks only from existing teams, which is sound for safety but not exact; and when the DD is disabled the removal is
-skipped. None of these makes a configuration contradict the code.
+skipped. None of these makes a configuration contradict the code. One more, from the code (`pickReadWriteServers`, `MoveKeys.cpp`): before a range is dropped,
+a destination that is already readable on its server (a no-wait query that the storage server answers only for a readable shard, `storageserver.cpp`) is promoted
+to a source; a half-fetched destination is not. The model has no destinations, so it cannot show that case, and where the code promotes a readable destination
+it does better than the model's drop; the single-owner case that `RM_today.cfg` shows (no move in flight, since the teardown clears the queue first) is unaffected.
 
 ## Split and merge
 
@@ -155,7 +162,7 @@ skipped. None of these makes a configuration contradict the code.
 relocation wants new servers) and the review of the operations table for the rest. It is a model of the original format, where a move in flight is
 only a destination on the shard. Its result is mostly a negative one, which is the point: split and merge have no persistent operation of their own,
 so everything persistent about them is the move; the model adds only what a move over a run of chunks and a lost in-memory boundary can break.
-The model derives boundaries from values; the code writes the server-keys boundaries at the start of a move (coalescing each destination's range) and the
+`SplitMerge.tla` serialises: a split or merge happens only when no move is in flight, and each job is optional. In the code a split sends its relocations while others are in flight, and the launcher cancels overlapping in-flight moves and relaunches the uncovered remainders with new ids; in the original format cancellation does no cleanup and only the next start overwrites a stale destination, a case the model cannot reach. `SMG_live.cfg` has no failures, so the health cancel is not exercised. `ShardMoves.tla` does model overlap and cancellation for the record-based format but does not relaunch remainders. The model derives boundaries from values; the code writes the server-keys boundaries at the start of a move (coalescing each destination's range) and the
 key-servers boundaries at start and finish, so a merge changes persistent boundaries earlier than the model's single "move" step shows, which
 the model abstracts. Bounds are small (3 atoms) and a pass is "no violation within them". A real merge may also replace relocations already queued over its parts, and
 the model has one job at a time, so it does not exercise that.
@@ -168,6 +175,14 @@ partial states the code has. The finish has no retry cap, and the model confirms
 blocks the move until something outside it cancels, and the cancel is the queue's health check on the destination team. Cleanup in passes follows the
 code's row-limited loop and its Deleting rewrite. Not modelled: conflicting destination ids and two records at once, the bulk-load task state in the
 record, the original format, the lock, checkpoints, and the audit pre- and post-checks.
+
+## Weak checks in `Reconciler.tla`
+
+`QuietWhenConverged` cannot fail: its antecedent (owners equal the proposal, no move, a valid proposal) already falsifies the start, finish and cancel
+guards it asserts are off, so it is a sanity check on the definitions, not evidence; it says nothing about adopt, replan, repair or fetch.
+`NoSilentStall` checks that the case split in `BlockReason` covers every stuck state, not that a controller reports one. `RC_norepair_reported.cfg`
+violates `ExclusionSettles`: when the policy never corrects an invalid proposal, reporting the block does not make the exclusion complete, so the
+contract "progress or a reported block" is weaker than "the exclusion completes", and that is the result, not a pass.
 
 ## Several moves at once
 
@@ -186,7 +201,11 @@ replaces the status, and removing that exclusion later sets it to NONE. The wigg
 or a restart, makes it start the server again. The model has to represent that the drain takes long enough for an operator to change their
 mind; in a real cluster a drain takes minutes to hours. Two earlier runs of this model failed liveness for reasons that were in the model, not the
 code (a missing replacement recruit, then the last server being unremovable); they were fixed before the results above and the traces are
-in the journal of the wiki. The pause flag is a free variable: the health check's thresholds and hysteresis are not modelled. A second review
+in the journal of the wiki. The stall needs the operator's exclusion to be on the exact address and port the wiggler marked: the code keeps one entry per
+address form (address and port, address alone, and the secondary forms) and takes the worst status over the forms (`DDTeamCollection.cpp`, around 1565-1600),
+while the wiggler marks only the address-and-port entry. An exclusion by address alone leaves that entry WIGGLING, so the server stays undesired and
+the wiggle is not stuck. The model has one status per server and cannot express the other form, so its result is for the address-and-port form only.
+The pause flag is a free variable: the health check's thresholds and hysteresis are not modelled. A second review
 of the model against the code also lists what it leaves out: the health wait before a start, the rest gate and the age gate, the order of the
 wiggle-id writes (the id is persisted before the wiggler adopts it, and erased before it is forgotten), the filters applied when the persisted
 id is restored, the FAILED status, TSS handling and the stop signal; the model's own `wiggled` set, last-server guard and same-name recruit have no
