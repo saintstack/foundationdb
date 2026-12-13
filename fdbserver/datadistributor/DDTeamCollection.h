@@ -490,6 +490,9 @@ protected:
 	// Return a vector of futures wait for all data is moved to other teams.
 	Future<Void> excludeStorageServersForWiggle(const UID& id);
 
+	// Applies the exclusion and failure lists read from the database to the in-memory status of each address.
+	void applyTrackedExclusions(const std::set<AddressExclusion>& excluded, const std::set<AddressExclusion>& failed);
+
 	// Include wiggled storage servers by setting their status from `WIGGLING`
 	// to `NONE`. The storage recruiter will recruit them as new storage servers
 	void includeStorageServersForWiggle();
