@@ -12,6 +12,7 @@ ASSUME Finite == IsFiniteSet(Servers) /\ IsFiniteSet(Ranges)
 ASSUME Sizes == K \in Nat /\ K >= 1 /\ Budget \in Nat /\ MaxFailures \in Nat /\ MaxFailures < K
 ASSUME Seeds == /\ InitOwners \in [Ranges -> SUBSET Servers]
                /\ \A r \in Ranges : Cardinality(InitOwners[r]) = K
+ASSUME Maxes == MaxCrashes \in Nat /\ MaxExcludes \in Nat /\ MaxProposals \in Nat
 ASSUME Safeguards == ValidateProposals = TRUE /\ CheckFetched = TRUE /\ AddBeforeRemove = TRUE
 
 Inv ==
@@ -230,5 +231,83 @@ THEOREM Safety == Spec => [](TypeOK /\ OwnersHaveData /\ FloorHeld /\ BudgetHeld
 <1>1. Inv => TypeOK /\ OwnersHaveData /\ FloorHeld /\ BudgetHeld /\ DataAvailable
   BY AvailableFromInv DEF Inv
 <1> QED BY Safe, <1>1, PTL
+
+\* ---- A liveness proof (WF1) ----
+(* Once the bounded environment is used up (no more failures, exclusions or crashes), a range whose move is ready to finish stops
+   moving. The proof uses weak fairness of Finish(r) for that one range: stronger than the specification's fairness, which is on
+   "some range's Finish" and does not force a particular range's. Convergence of the whole system (EventuallyConverged) is not
+   proved here. *)
+
+Quiet == failures = MaxFailures /\ crashes = MaxCrashes /\ excludes = MaxExcludes
+
+LEMMA ReadyStep ==
+    ASSUME Inv, NEW r \in Ranges, Quiet, CanFinish(r), [Next]_vars
+    PROVE  (Quiet /\ CanFinish(r))' \/ ~Moving(r)'
+<1>1. CASE UNCHANGED vars
+  BY <1>1 DEF Quiet, CanFinish, Moving, vars, UpSet, ExcludedSet
+<1>2. CASE Next
+  <2>1. CASE \E s \in Servers : Fail(s)
+    BY <2>1, Sizes, Maxes DEF Quiet, Fail
+  <2>2. CASE \E s \in Servers : Exclude(s)
+    BY <2>2, Sizes, Maxes DEF Quiet, Exclude
+  <2>3. CASE Crash
+    BY <2>3, Sizes, Maxes DEF Quiet, Crash
+  <2>4. CASE \E q \in Ranges, T \in SUBSET Servers : Propose(q, T)
+    BY <2>4 DEF Quiet, CanFinish, Moving, Propose, UpSet, ExcludedSet
+  <2>5. CASE \E s \in Servers, q \in Ranges : Fetch(s, q)
+    <3>1. PICK s \in Servers, q \in Ranges : Fetch(s, q)  BY <2>5
+    <3> QED BY <3>1, Inv DEF Quiet, CanFinish, Moving, Fetch, UpSet, ExcludedSet, Inv, TypeOK
+  <2>6. CASE \E q \in Ranges : Start(q) \/ Finish(q) \/ Cancel(q) \/ ReplanMove(q) \/ AdoptMove(q) \/ Repair(q)
+    <3>1. PICK q \in Ranges : Start(q) \/ Finish(q) \/ Cancel(q) \/ ReplanMove(q) \/ AdoptMove(q) \/ Repair(q)  BY <2>6
+    <3>2. CASE Start(q)
+      BY <3>2, Safeguards, Inv DEF Quiet, CanFinish, Moving, Start, CanStart, UpSet, ExcludedSet, Inv, TypeOK
+    <3>3. CASE Finish(q)
+      <4>1. CASE q = r
+        BY <4>1, <3>3, Inv DEF Finish, Moving, Inv, TypeOK
+      <4>2. CASE q # r
+        BY <4>2, <3>3, Inv DEF Quiet, CanFinish, Moving, Finish, Cleared, UpSet, ExcludedSet, Inv, TypeOK
+      <4> QED BY <4>1, <4>2
+    <3>4. CASE Cancel(q)
+      <4>1. CASE q = r
+        BY <4>1, <3>4, Safeguards, Inv DEF CanFinish, CanCancel, Cancel, UpSet, ExcludedSet, Inv, TypeOK
+      <4>2. CASE q # r
+        BY <4>2, <3>4, Inv DEF Quiet, CanFinish, Moving, Cancel, Cleared, UpSet, ExcludedSet, Inv, TypeOK
+      <4> QED BY <4>1, <4>2
+    <3>5. CASE ReplanMove(q)
+      <4>1. CASE q = r
+        BY <4>1, <3>5, Inv DEF ReplanMove, Moving, Inv, TypeOK
+      <4>2. CASE q # r
+        BY <4>2, <3>5, Inv DEF Quiet, CanFinish, Moving, ReplanMove, Cleared, UpSet, ExcludedSet, Inv, TypeOK
+      <4> QED BY <4>1, <4>2
+    <3>6. CASE AdoptMove(q)
+      BY <3>6, Inv DEF Quiet, CanFinish, Moving, AdoptMove, CanAdopt, UpSet, ExcludedSet, Inv, TypeOK
+    <3>7. CASE Repair(q)
+      BY <3>7 DEF Quiet, CanFinish, Moving, Repair, UpSet, ExcludedSet
+    <3> QED BY <3>1, <3>2, <3>3, <3>4, <3>5, <3>6, <3>7
+  <2> QED BY <1>2, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6 DEF Next
+<1> QED BY <1>1, <1>2
+
+LEMMA ReadyEnabled ==
+    ASSUME Inv, NEW r \in Ranges, Quiet, CanFinish(r)
+    PROVE  ENABLED <<Finish(r)>>_vars
+BY ExpandENABLED, Inv DEF Finish, CanFinish, Moving, vars, Cleared, Inv, TypeOK
+
+ReadyPre(r) == Quiet /\ CanFinish(r) /\ Inv
+
+(* The three premises of the WF1 rule for P = ReadyPre(r), Q = ~Moving(r), A = Finish(r). With them, the rule
+   [][Next]_vars /\ WF_vars(Finish(r)) => (ReadyPre(r) ~> ~Moving(r)) gives the leads-to; this version of TLAPS does not apply the
+   temporal rules, so the last step is the paper rule, not a machine-checked one. *)
+THEOREM FinishLivePremises ==
+    ASSUME NEW r \in Ranges
+    PROVE  /\ ReadyPre(r) /\ [Next]_vars => ReadyPre(r)' \/ (~Moving(r))'
+           /\ ReadyPre(r) /\ <<Next /\ Finish(r)>>_vars => (~Moving(r))'
+           /\ ReadyPre(r) => ENABLED <<Finish(r)>>_vars
+<1>1. ReadyPre(r) /\ [Next]_vars => ReadyPre(r)' \/ (~Moving(r))'
+  BY ReadyStep, StepInv DEF ReadyPre
+<1>2. ReadyPre(r) /\ <<Next /\ Finish(r)>>_vars => (~Moving(r))'
+  BY DEF ReadyPre, Finish, Moving, Inv, TypeOK
+<1>3. ReadyPre(r) => ENABLED <<Finish(r)>>_vars
+  BY ReadyEnabled DEF ReadyPre
+<1> QED BY <1>1, <1>2, <1>3
 
 =============================================================================

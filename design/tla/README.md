@@ -182,7 +182,7 @@ nothing about today's bug (it removes the operator actions); `WG.cfg` is a propo
 
 ## Proof
 
-`ReconcilerProof.tla` is a TLAPS proof (253 obligations, all proved by `tlapm` 1.6.0-pre with its bundled Zenon and Z3) that `Reconciler.tla`
+`ReconcilerProof.tla` is a TLAPS proof (351 obligations, all proved by `tlapm` 1.6.0-pre with its bundled Zenon and Z3) that `Reconciler.tla`
 keeps `TypeOK`, `OwnersHaveData`, `FloorHeld`, `BudgetHeld` and `DataAvailable` in every reachable state: `Safety == Spec => [](...)`. It
 does so by showing a single invariant `Inv` is true initially and preserved by every action (`StepInv`). Unlike a TLC pass, it holds for
 any number of servers and ranges and any `K`, `Budget` and `MaxFailures`; check it with `tlapm ReconcilerProof.tla` (it runs `ps`, so
@@ -193,7 +193,15 @@ What it assumes, as `ASSUME`s in the module: the sets are finite; `K >= 1`, `Bud
 `ValidateProposals`, `CheckFetched` and `AddBeforeRemove` are on. `RC.cfg` satisfies all of them, so the assumptions are consistent with
 the model TLC checks. `Adopt`, `RecheckExcluded`, `Replan`, `PolicyRepairs` and `ReportBlocked` are left free: the proof holds for each.
 
-What it does not cover: liveness (`EventuallyConverged`, `ExclusionSettles`), the exclusion properties (`PotentialOnlyRisesByEnvironment`,
+Liveness, one narrow piece: once the environment is used up (`Quiet`: no failures, exclusions or crashes left), a range whose move is ready to finish
+(`CanFinish(r)`) stops moving. The proof is the weak-fairness rule WF1 for `Finish(r)`: `FinishLivePremises` proves its three premises (the step
+preserves readiness or ends the move, the finish step ends it, and readiness implies the finish is enabled, including the `ENABLED` goal, which
+`ExpandENABLED` handles). The last step, applying the rule, is not machine-checked: this `tlapm` declares the temporal rules but does not apply
+them, and `PTL` cannot link `WF` to `ENABLED` (tried; only that step failed). It also needs weak fairness of `Finish(r)` for that one range, which
+is stronger than the specification's fairness (`WF_vars(\E r : Finish(r))` does not force a particular range's finish); a proof of
+`EventuallyConverged` itself would need a well-founded measure over the remaining starts, finishes and the bounded environment, and was not attempted.
+
+What it does not cover: the rest of liveness (`EventuallyConverged`, `ExclusionSettles`), the exclusion properties (`PotentialOnlyRisesByEnvironment`,
 `NoSilentStall`, `DoneMeansEmpty`), and any configuration with a safeguard off (TLC's negative controls fail there, which is the point of
 them). The proof is about the specification, not the code: the distance between `Reconciler.tla` and the real DD is what the conformance
 replay below samples.
