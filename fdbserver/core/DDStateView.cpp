@@ -180,6 +180,61 @@ std::vector<ExclusionProgress> exclusionProgress(const Snapshot& snapshot) {
 	return out;
 }
 
+const char* toString(BlockedReason r) {
+	switch (r) {
+	case BlockedReason::None:
+		return "None";
+	case BlockedReason::NotEnoughServers:
+		return "NotEnoughServers";
+	case BlockedReason::NoMoveInFlight:
+		return "NoMoveInFlight";
+	}
+	return "Unknown";
+}
+
+int64_t exclusionPotential(const Snapshot& snapshot) {
+	std::map<UID, const ServerView*> byId;
+	for (const ServerView& server : snapshot.servers) {
+		byId[server.id] = &server;
+	}
+	int64_t potential = 0;
+	for (const ShardView& shard : snapshot.shards) {
+		for (const UID& id : shard.src) {
+			auto it = byId.find(id);
+			if (it == byId.end()) {
+				continue;
+			}
+			if (it->second->failed) {
+				potential += 100;
+			} else if (it->second->excluded) {
+				potential += 1;
+			}
+		}
+	}
+	return potential;
+}
+
+BlockedReason blockedReason(const Snapshot& snapshot, int expectedTeamSize) {
+	if (exclusionPotential(snapshot) == 0) {
+		return BlockedReason::None;
+	}
+	if (expectedTeamSize > 0) {
+		int usable = 0;
+		for (const ServerView& server : snapshot.servers) {
+			usable += !server.excluded && !server.failed && !server.tss;
+		}
+		if (usable < expectedTeamSize) {
+			return BlockedReason::NotEnoughServers;
+		}
+	}
+	for (const ExclusionProgress& p : exclusionProgress(snapshot)) {
+		if (p.shardsOnServer > 0 && p.shardsMovingOff == 0) {
+			return BlockedReason::NoMoveInFlight;
+		}
+	}
+	return BlockedReason::None;
+}
+
 std::string describe(const Snapshot& snapshot, int expectedTeamSize) {
 	std::vector<Condition> conditions = evaluate(snapshot, expectedTeamSize);
 	std::map<ConditionType, int> counts = countByType(conditions);
@@ -204,6 +259,9 @@ std::string describe(const Snapshot& snapshot, int expectedTeamSize) {
 		out += format(" %s=%d", toString(t), it == counts.end() ? 0 : it->second);
 	}
 	out += "\n";
+	out += format("exclusionPotential=%lld blocked=%s\n",
+	              static_cast<long long>(exclusionPotential(snapshot)),
+	              toString(blockedReason(snapshot, expectedTeamSize)));
 	for (const ExclusionProgress& p : exclusionProgress(snapshot)) {
 		out += format("%s %s (%s): onServer=%d movingOff=%d notMoving=%d dataMoves=%d%s\n",
 		              p.failed ? "failed" : "excluded",
@@ -369,6 +427,33 @@ TEST_CASE("/fdbserver/DDStateView/exclusionProgress") {
 	snap.shards = { shard("a", "b", { 1, 2, 3 }), shard("b", "d", { 1, 2, 3 }) };
 	p = ddstate::exclusionProgress(snap);
 	ASSERT_EQ(p[0].shardsOnServer, 0);
+	return Void();
+}
+
+TEST_CASE("/fdbserver/DDStateView/potentialAndBlocked") {
+	ddstate::Snapshot snap;
+	snap.servers = { server(1), server(2), server(3), server(4, /*excluded=*/true), server(5) };
+	snap.servers[4].failed = true;
+	snap.shards = { shard("a", "b", { 1, 2, 4 }), // one replica on the excluded server
+		            shard("b", "c", { 1, 5, 3 }), // one replica on the failed server
+		            shard("c", "d", { 1, 2, 3 }) };
+	ASSERT_EQ(ddstate::exclusionPotential(snap), 101);
+	// Neither shard has a destination: a hint that nothing is moving.
+	ASSERT(ddstate::blockedReason(snap, 3) == ddstate::BlockedReason::NoMoveInFlight);
+	// Three servers are usable; a team of four cannot be built from them.
+	ASSERT(ddstate::blockedReason(snap, 4) == ddstate::BlockedReason::NotEnoughServers);
+	// With both on their way off, nothing is blocked.
+	snap.shards[0].dest = { UID(1, 1), UID(2, 2), UID(3, 3) };
+	snap.shards[1].dest = { UID(1, 1), UID(2, 2), UID(3, 3) };
+	ASSERT(ddstate::blockedReason(snap, 3) == ddstate::BlockedReason::None);
+	ASSERT(ddstate::describe(snap, 3).find("exclusionPotential=101 blocked=None") != std::string::npos);
+	// A server that is both excluded and failed counts once, as failed.
+	snap.servers[3].failed = true;
+	ASSERT_EQ(ddstate::exclusionPotential(snap), 200);
+	// Done: no shard names an excluded or failed server, and no reason is given however large the team.
+	snap.shards = { shard("a", "d", { 1, 2, 3 }) };
+	ASSERT_EQ(ddstate::exclusionPotential(snap), 0);
+	ASSERT(ddstate::blockedReason(snap, 99) == ddstate::BlockedReason::None);
 	return Void();
 }
 

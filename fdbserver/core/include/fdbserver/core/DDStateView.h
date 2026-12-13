@@ -105,10 +105,28 @@ struct ExclusionProgress {
 	int dataMovesTouching = 0; // persisted data moves that name the server as source or destination
 };
 
+// Why an exclusion cannot finish, as far as one snapshot shows it. A snapshot cannot tell a stalled move from one that has not
+// started yet, so NoMoveInFlight is a hint to look again, not a verdict: a stall is the same answer in successive snapshots.
+enum class BlockedReason {
+	None,
+	NotEnoughServers, // fewer servers are neither excluded nor failed nor testing servers than a team needs
+	NoMoveInFlight, // a server still holds shards and none of them has a destination without it
+};
+
+const char* toString(BlockedReason r);
+
 // `expectedTeamSize` of 0 skips the UnderReplicated check.
 std::vector<Condition> evaluate(const Snapshot& snapshot, int expectedTeamSize = 0);
 std::map<ConditionType, int> countByType(const std::vector<Condition>& conditions);
 std::vector<ExclusionProgress> exclusionProgress(const Snapshot& snapshot);
+
+// The progress measure of design/dd-reconciler.md for exclusions, counted in shards: every source replica on a failed server
+// weighs 100 and every source replica on a server that is excluded and not failed weighs 1. It is zero when no excluded or
+// failed server is a source of any shard. A failed server here is one the operator marked failed, not one detected down.
+int64_t exclusionPotential(const Snapshot& snapshot);
+
+// None when the potential is zero or nothing in the snapshot blocks it. `expectedTeamSize` of 0 skips the NotEnoughServers check.
+BlockedReason blockedReason(const Snapshot& snapshot, int expectedTeamSize = 0);
 
 // A short human-readable report: totals, a count per condition type, and one line per excluded server.
 std::string describe(const Snapshot& snapshot, int expectedTeamSize = 0);
