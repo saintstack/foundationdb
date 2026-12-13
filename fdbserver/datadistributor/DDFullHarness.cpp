@@ -86,6 +86,12 @@ class HarnessTeamCollection final : public DDTeamCollection {
 public:
 	using DDTeamCollection::DDTeamCollection;
 	void setExcluded(const AddressExclusion& address) { excludedServers.set(address, Status::EXCLUDED); }
+	void markDown(UID id) {
+		ServerStatus status = server_status.get(id);
+		status.isFailed = true;
+		server_status.set(id, status);
+	}
+	bool safeToExclude(std::vector<UID> servers) { return exclusionSafetyCheck(servers); }
 };
 
 // Six fake servers in distinct zones and one three-server team that owns the whole keyspace.
@@ -1228,6 +1234,32 @@ TEST_CASE("/DataDistribution/FullHarness/DrainExcludedServer") {
 // The real shard tracker joins: it sizes every shard through the fake storage servers' answers and serves the queue's
 // and the team collection's metrics requests. At a size inside its thresholds it must ask for no moves of its own, so
 // the drain moves exactly the shards that were on the excluded server.
+// `exclude failed` asks the data distributor whether any team would be left too small. Counting members that are down as
+// remaining lets an operator mark the last live holder of a team failed. With DD_EXCLUDE_SAFETY_COUNTS_LIVE only live members
+// count.
+TEST_CASE("/DataDistribution/FullHarness/ExcludeFailedSafetyCountsLiveMembers") {
+	DrainFixture f(12, 60);
+	co_await delay(15.0);
+	ServerKnobs* knobs = const_cast<ServerKnobs*>(SERVER_KNOBS);
+	const std::vector<UID> team = f.placement.owners[0]; // a shard's team is a team the collection built
+	ASSERT_EQ(team.size(), 3);
+	// Two members of the team are down; the third is the only live copy.
+	f.tc->markDown(team[1]);
+	f.tc->markDown(team[2]);
+	knobs->DD_EXCLUDE_SAFETY_COUNTS_LIVE = false;
+	const bool today = f.tc->safeToExclude({ team[0] });
+	knobs->DD_EXCLUDE_SAFETY_COUNTS_LIVE = true;
+	const bool counted = f.tc->safeToExclude({ team[0] });
+	const bool downOnly = f.tc->safeToExclude({ team[1] }); // a down member is already not a holder
+	std::cout << "excluding the only live member: today safe=" << today << ", counting live members safe=" << counted
+	          << "; excluding a down member safe=" << downOnly << "\n";
+	ASSERT(today);
+	ASSERT(!counted);
+	ASSERT(downOnly);
+	knobs->DD_EXCLUDE_SAFETY_COUNTS_LIVE = false;
+	co_await f.shutdown();
+}
+
 TEST_CASE("/DataDistribution/FullHarness/DrainExcludedServerWithTracker") {
 	DrainFixture f(12, 60, /*withTracker=*/true);
 	co_await delay(30.0);

@@ -6479,7 +6479,17 @@ bool DDTeamCollection::exclusionSafetyCheck(std::vector<UID>& excludeServerIDs) 
 		                                teamServerIDs.end(),
 		                                intersectSet.begin());
 		intersectSet.resize(it - intersectSet.begin());
-		if (teamServerIDs.size() - intersectSet.size() < SERVER_KNOBS->DD_EXCLUDE_MIN_REPLICAS) {
+		int remaining = teamServerIDs.size() - intersectSet.size();
+		if (SERVER_KNOBS->DD_EXCLUDE_SAFETY_COUNTS_LIVE) {
+			// A member that is down holds no usable copy: excluding the others would leave the team with no live holder.
+			for (const UID& id : teamServerIDs) {
+				if (!std::binary_search(excludeServerIDs.begin(), excludeServerIDs.end(), id) &&
+				    server_status.count(id) && server_status.get(id).isFailed) {
+					remaining--;
+				}
+			}
+		}
+		if (remaining < SERVER_KNOBS->DD_EXCLUDE_MIN_REPLICAS) {
 			return false;
 		}
 	}
