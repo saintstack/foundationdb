@@ -29,6 +29,7 @@ TLC binds a local port, which some sandboxes forbid. The module for `X.cfg` or `
 | `Removal` (instantiated by `RM`) | Removing a server: drain then remove, and the failed-server path that strips a server from every range without moving data, with a persisted lost-range record and a last-copy guard as switches. 4 servers, 2 ranges, 2 replicas, at most 1 failure, 1 exclusion and 2 operator marks. | `ListedIfOwner`, `OwnersHaveDataUnlessDeclared`; action property `NoLiveDataDestroyed`; liveness `ExcludedRemoved` |
 | `SplitMerge` (instantiated by `SMG`) | Split and merge as the DD does them today: in-memory boundaries that write nothing persistent, a relocation of a run of atoms done chunk by chunk (write the destination, fetch, make it the replica set), and a DD crash that loses the in-memory boundaries and re-queues runs with a persisted destination. 4 servers, 3 atoms, 2 replicas, at most 2 split or merge operations, 2 moves, 1 crash and 1 failure. | `SrcHasData`, `FloorHeld`, `DataAvailable`, `DestCovered`; liveness `EventuallyClean` |
 | `Wiggle` (instantiated by `WG`) | The control state machine of the perpetual storage wiggle (`DDTeamCollection.cpp`): the wiggled server, the future it waits on, the pause flag, the in-memory status of each server (none, wiggling, excluded), against operator exclusions and inclusions, health pauses and DD restarts; replacement recruitment. 3 servers, at most 2 operator actions, 3 pause toggles and 1 restart. | `ArmedImpliesDraining`; liveness `WiggleCompletes` |
+| `ShardMove` (instantiated by `SMV`) | The shard-encoded move: start and finish one atom at a time with a data-move record (Prepare, Running, Deleting), the queue's cancel, a cleanup that works in passes, a DD crash, and recovery at DD start (adopt a valid record, clean up a Deleting one, cancel an invalid one). 4 servers, 2 atoms, 2 replicas, at most 2 moves, 1 crash, 1 failure, 1 cancel and 1 server removal. | `SrcHasData`, `FloorHeld`, `DataAvailable`, `RecordCoversDest`, `DestCovered`; liveness `EventuallyClean` |
 | `Fencing` (instantiated by `FN`) | A stale data distributor and the lock that fences it: two DD generations, the old one left alive as a zombie, each with an in-memory plan of the move it is driving; two switchable safeguards, the lock check (`Fence`) and the persisted-move identity check (`MatchMove`). 3 servers, 1 range, 2 replicas, 2 generations, at most 1 death, 1 failure, 2 proposals and 3 moves. | `DataAvailable`, `OwnersHaveData`, `FloorHeld`, `BudgetHeld`, `NoStaleWrites`; liveness `EventuallyConverged` (assuming the lock holder stays alive) |
 
 ## Verdicts
@@ -91,6 +92,10 @@ expected to fail: it keeps a failure mode in view or acts as a negative control.
 | `WG_today.cfg` | today's behaviour: an inclusion sets the status to NONE | VIOLATED (`ArmedImpliesDraining`): the server is wiggled, the operator excludes it (status overwritten) and includes it again (status NONE), and the wiggler waits on a server nothing is draining |
 | `WG_today_live.cfg` | today's behaviour, liveness only | VIOLATED (`WiggleCompletes`): the same 6-step scenario, with the pause flag off and the operator quiet, never ends |
 | `WG_noops.cfg` | today's behaviour with no operator actions | PASS: the wiggler alone, with pauses and a restart, always finishes |
+| `SMV.cfg` | all safeguards on | PASS |
+| `SMV_nocancelhealth.cfg` | the queue never cancels a move whose destination is unhealthy | VIOLATED (liveness `EventuallyClean`): a destination fails after its chunk is written and finish, which has no retry cap, waits for it for ever |
+| `SMV_norecoverclean.cfg` | recovery does not finish the cleanup of a Deleting record | VIOLATED (`DestCovered`): a crash between two cleanup passes leaves a destination no job or cleanup owns |
+| `SMV_redirect.cfg` | a retried start may use a different destination under the same move id | VIOLATED (liveness): the record's destination set is the union and no atom's destination equals it, so finish cannot pass its re-verify; the code's retry loop does reuse the move id, but reaching the state needs an earlier chunk's destination to be unlisted, which only failed-server removal does, and that restarts the DD |
 | `RC_noreplan.cfg` | a valid persisted move is never replaced: it finishes to its old target even if the policy now wants another | PASS: replanning is allowed by `RC.cfg`, not needed for safety or convergence |
 | `RC_replan_witness.cfg` | invariant that no replan is ever enabled | VIOLATED (`NoReplanEnabled`): a reachability witness, shows `RC.cfg` does exercise `ReplanMove` |
 | `FN.cfg` | lock check and move identity check both on | PASS |
@@ -149,6 +154,15 @@ The model derives boundaries from values; the code writes the server-keys bounda
 key-servers boundaries at start and finish, so a merge changes persistent boundaries earlier than the model's single "move" step shows, which
 the model abstracts. Bounds are small (3 atoms) and a pass is "no violation within them". A real merge may also replace relocations already queued over its parts, and
 the model has one job at a time, so it does not exercise that.
+
+## Shard-encoded move
+
+`ShardMove.tla` follows `startMoveShards` and `finishMoveShards` (`MoveKeys.cpp`), which the author read for the start path, the record, and the finish
+re-verify against the record's destination set (`destUnchanged` and the call at line 2807). One atom is one chunk, so a move over two atoms has the
+partial states the code has. The finish has no retry cap, and the model confirms what that costs: a destination that fails after its chunk is written
+blocks the move until something outside it cancels, and the cancel is the queue's health check on the destination team. Cleanup in passes follows the
+code's row-limited loop and its Deleting rewrite. Not modelled: conflicting destination ids and two records at once, the bulk-load task state in the
+record, the original format, the lock, checkpoints, and the audit pre- and post-checks.
 
 ## Wiggle
 
