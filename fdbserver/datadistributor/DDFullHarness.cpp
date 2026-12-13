@@ -86,6 +86,11 @@ class HarnessTeamCollection final : public DDTeamCollection {
 public:
 	using DDTeamCollection::DDTeamCollection;
 	void setExcluded(const AddressExclusion& address) { excludedServers.set(address, Status::EXCLUDED); }
+	Future<Void> wiggle(UID id) { return excludeStorageServersForWiggle(id); }
+	void includeWiggled() { includeStorageServersForWiggle(); }
+	void applyExclusions(std::set<AddressExclusion> const& excluded) { applyTrackedExclusions(excluded, {}); }
+	// NONE 0, WIGGLING 1, EXCLUDED 2, FAILED 3
+	int statusOf(const AddressExclusion& address) { return static_cast<int>(excludedServers.get(address)); }
 };
 
 // Six fake servers in distinct zones and one three-server team that owns the whole keyspace.
@@ -1228,6 +1233,50 @@ TEST_CASE("/DataDistribution/FullHarness/DrainExcludedServer") {
 // The real shard tracker joins: it sizes every shard through the fake storage servers' answers and serves the queue's
 // and the team collection's metrics requests. At a size inside its thresholds it must ask for no moves of its own, so
 // the drain moves exactly the shards that were on the excluded server.
+// The wiggler marks the server it is draining WIGGLING and waits for the server to leave the server list. An operator
+// exclusion on the same address and port replaces that status, and removing the exclusion again sets it to NONE, which
+// leaves the wiggler waiting on a server that nothing drains. With DD_WIGGLE_RESTORE_AFTER_INCLUDE the status goes back
+// to WIGGLING while the wiggler is still armed on the server. An exclusion by address alone is a different entry and does
+// not touch the wiggler's.
+TEST_CASE("/DataDistribution/FullHarness/WiggleStatusAfterExclusionRemoved") {
+	DrainFixture f(12, 60);
+	co_await delay(15.0);
+	ServerKnobs* knobs = const_cast<ServerKnobs*>(SERVER_KNOBS);
+	for (bool restore : { false, true }) {
+		knobs->DD_WIGGLE_RESTORE_AFTER_INCLUDE = restore;
+		const StorageServerInterface& ssi = f.servers[restore ? 1 : 0];
+		const AddressExclusion address(ssi.address().ip, ssi.address().port);
+		Future<Void> armed = f.tc->wiggle(ssi.id());
+		ASSERT(!armed.isReady());
+		ASSERT_EQ(f.tc->statusOf(address), 1);
+		f.tc->applyExclusions({ address });
+		ASSERT_EQ(f.tc->statusOf(address), 2);
+		f.tc->applyExclusions({});
+		std::cout << "restore=" << restore << ": status after the exclusion is removed: " << f.tc->statusOf(address)
+		          << "\n";
+		ASSERT_EQ(f.tc->statusOf(address), restore ? 1 : 0);
+		// A pause or a finish includes the wiggled servers again; after that a removed exclusion must not bring WIGGLING back.
+		f.tc->includeWiggled();
+		ASSERT_EQ(f.tc->statusOf(address), 0);
+		f.tc->applyExclusions({ address });
+		f.tc->applyExclusions({});
+		ASSERT_EQ(f.tc->statusOf(address), 0);
+	}
+	knobs->DD_WIGGLE_RESTORE_AFTER_INCLUDE = false;
+
+	const StorageServerInterface& other = f.servers[2];
+	const AddressExclusion address(other.address().ip, other.address().port);
+	const AddressExclusion ipOnly(other.address().ip);
+	Future<Void> armed = f.tc->wiggle(other.id());
+	ASSERT_EQ(f.tc->statusOf(address), 1);
+	f.tc->applyExclusions({ ipOnly });
+	ASSERT_EQ(f.tc->statusOf(address), 1);
+	f.tc->applyExclusions({});
+	ASSERT_EQ(f.tc->statusOf(address), 1);
+	f.tc->includeWiggled();
+	co_await f.shutdown();
+}
+
 TEST_CASE("/DataDistribution/FullHarness/DrainExcludedServerWithTracker") {
 	DrainFixture f(12, 60, /*withTracker=*/true);
 	co_await delay(30.0);

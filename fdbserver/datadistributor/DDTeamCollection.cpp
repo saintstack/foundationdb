@@ -2311,26 +2311,7 @@ public:
 			// wait for new set of excluded servers
 			co_await exclusionTracker.changed.onTrigger();
 
-			// Reset and reassign self->excludedServers based on excluded, but we only
-			// want to trigger entries that are different
-			// Do not retrigger and double-overwrite failed or wiggling servers
-			auto old = self->excludedServers.getKeys();
-			for (const auto& o : old) {
-				if (!exclusionTracker.excluded.contains(o) && !exclusionTracker.failed.contains(o) &&
-				    !(self->excludedServers.count(o) &&
-				      self->excludedServers.get(o) == DDTeamCollection::Status::WIGGLING)) {
-					self->excludedServers.set(o, DDTeamCollection::Status::NONE);
-				}
-			}
-			for (const auto& n : exclusionTracker.excluded) {
-				if (!exclusionTracker.failed.contains(n)) {
-					self->excludedServers.set(n, DDTeamCollection::Status::EXCLUDED);
-				}
-			}
-
-			for (const auto& f : exclusionTracker.failed) {
-				self->excludedServers.set(f, DDTeamCollection::Status::FAILED);
-			}
+			self->applyTrackedExclusions(exclusionTracker.excluded, exclusionTracker.failed);
 
 			TraceEvent("DDExcludedServersChanged", self->distributorId)
 			    .detail("AddressesExcluded", exclusionTracker.excluded.size())
@@ -6432,6 +6413,33 @@ Future<Void> DDTeamCollection::excludeStorageServersForWiggle(const UID& id) {
 		}
 	}
 	return moveFuture;
+}
+
+void DDTeamCollection::applyTrackedExclusions(const std::set<AddressExclusion>& excluded,
+                                              const std::set<AddressExclusion>& failed) {
+	// Reset and reassign excludedServers based on excluded, but we only
+	// want to trigger entries that are different
+	// Do not retrigger and double-overwrite failed or wiggling servers
+	auto old = excludedServers.getKeys();
+	for (const auto& o : old) {
+		if (!excluded.contains(o) && !failed.contains(o) &&
+		    !(excludedServers.count(o) && excludedServers.get(o) == DDTeamCollection::Status::WIGGLING)) {
+			// An operator exclusion that replaced WIGGLING on the server the wiggler still waits on must give the status
+			// back, or nothing drains the server and the wiggler waits until a pause or a restart.
+			const bool stillWiggled = SERVER_KNOBS->DD_WIGGLE_RESTORE_AFTER_INCLUDE &&
+			                          std::find(wiggleAddresses.begin(), wiggleAddresses.end(), o) != wiggleAddresses.end();
+			excludedServers.set(o, stillWiggled ? DDTeamCollection::Status::WIGGLING : DDTeamCollection::Status::NONE);
+		}
+	}
+	for (const auto& n : excluded) {
+		if (!failed.contains(n)) {
+			excludedServers.set(n, DDTeamCollection::Status::EXCLUDED);
+		}
+	}
+
+	for (const auto& f : failed) {
+		excludedServers.set(f, DDTeamCollection::Status::FAILED);
+	}
 }
 
 void DDTeamCollection::includeStorageServersForWiggle() {
