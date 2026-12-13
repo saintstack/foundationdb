@@ -134,8 +134,10 @@ in the middle of it. A second review of the model against the code also lists th
 read-write destinations to sources before it drops a range; it handles move records and both shard formats; it removes one failed server per
 DD generation and needs the DD enabled; the team it assigns can be short or unhealthy (now modelled, see `RM_team.cfg`); the
 remove step also clears locality, tag, TSS and quarantine entries and waits and retries when the server still owns keys; the model's removal
-requires an unhealthy server, a condition the code's tracker supplies and the removal function does not check. None of these makes a
-configuration contradict the code.
+requires an unhealthy server, a condition the code's tracker supplies and the removal function does not check. A third review adds: an empty team makes the code fail in the middle of a page (an internal error that aborts the teardown, not just a
+step that is not enabled); the team's "healthy" flag is a cached one that may be stale at teardown; the model picks from any K-subset or (K-1)-subset of
+listed servers where the code picks only from existing teams, which is sound for safety but not exact; and when the DD is disabled the removal is
+skipped. None of these makes a configuration contradict the code.
 
 ## Split and merge
 
@@ -143,7 +145,9 @@ configuration contradict the code.
 relocation wants new servers) and the review of the operations table for the rest. It is a model of the original format, where a move in flight is
 only a destination on the shard. Its result is mostly a negative one, which is the point: split and merge have no persistent operation of their own,
 so everything persistent about them is the move; the model adds only what a move over a run of chunks and a lost in-memory boundary can break.
-Bounds are small (3 atoms) and a pass is "no violation within them". A real merge may also replace relocations already queued over its parts, and
+The model derives boundaries from values; the code writes the server-keys boundaries at the start of a move (coalescing each destination's range) and the
+key-servers boundaries at start and finish, so a merge changes persistent boundaries earlier than the model's single "move" step shows, which
+the model abstracts. Bounds are small (3 atoms) and a pass is "no violation within them". A real merge may also replace relocations already queued over its parts, and
 the model has one job at a time, so it does not exercise that.
 
 ## Wiggle
