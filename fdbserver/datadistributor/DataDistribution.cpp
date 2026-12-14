@@ -286,7 +286,9 @@ Future<Void> traceExclusionProgress(Database cx, int expectedTeamSize, UID ddId)
 			}
 			intervalsSinceScan = 0;
 			lastFingerprint = fingerprint;
+			const double scanStart = now();
 			ddstate::Snapshot snapshot = co_await ddstate::readSnapshot(cx);
+			const double scanSeconds = now() - scanStart;
 			ddstate::ExclusionProgressTracker::Reading r =
 			    tracker.update(snapshot, expectedTeamSize, SERVER_KNOBS->DD_EXCLUSION_PROGRESS_STALL_READINGS);
 			settled = r.potential == 0;
@@ -298,6 +300,7 @@ Future<Void> traceExclusionProgress(Database cx, int expectedTeamSize, UID ddId)
 			    .detail("Stalled", r.stalled)
 			    .detail("Servers", servers.size())
 			    .detail("Shards", snapshot.shards.size())
+			    .detail("ScanSeconds", scanSeconds)
 			    .detail("ReadVersionBegin", snapshot.readVersionBegin)
 			    .detail("ReadVersionEnd", snapshot.readVersionEnd);
 			for (int i = 0; i < servers.size() && i < maxServersTraced; i++) {
