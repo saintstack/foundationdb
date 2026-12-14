@@ -131,6 +131,27 @@ BlockedReason blockedReason(const Snapshot& snapshot, int expectedTeamSize = 0);
 // A short human-readable report: totals, a count per condition type, and one line per excluded server.
 std::string describe(const Snapshot& snapshot, int expectedTeamSize = 0);
 
+// Counts successive readings of the exclusion potential that show no progress. A reading counts as no progress when the
+// potential is positive and equal to the previous one; a fall, a rise (new work) or zero starts the count again.
+struct ExclusionProgressTracker {
+	struct Reading {
+		int64_t potential = 0;
+		BlockedReason reason = BlockedReason::None;
+		int flatReadings = 0; // successive readings with the same positive potential
+		bool stalled = false; // flatReadings has reached the limit
+	};
+	Reading update(const Snapshot& snapshot, int expectedTeamSize, int stallReadings);
+	void reset();
+
+private:
+	int64_t last = -1;
+	int flat = 0;
+};
+
+// One small transaction: the keys of every excluded or failed server and locality joined into one string; empty when there is
+// none. Lets a periodic reader skip the shard scan when nothing is excluded or the set has not changed.
+Future<std::string> exclusionFingerprint(Database cx);
+
 // Reads the snapshot from the system keyspace. Takes no lock and writes nothing.
 Future<Snapshot> readSnapshot(Database cx);
 
