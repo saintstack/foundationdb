@@ -235,6 +235,28 @@ BlockedReason blockedReason(const Snapshot& snapshot, int expectedTeamSize) {
 	return BlockedReason::None;
 }
 
+ExclusionProgressTracker::Reading ExclusionProgressTracker::update(const Snapshot& snapshot,
+                                                                   int expectedTeamSize,
+                                                                   int stallReadings) {
+	Reading r;
+	r.potential = exclusionPotential(snapshot);
+	r.reason = blockedReason(snapshot, expectedTeamSize);
+	if (r.potential == 0) {
+		reset();
+	} else {
+		flat = (last >= 0 && r.potential == last) ? flat + 1 : 0;
+		last = r.potential;
+	}
+	r.flatReadings = flat;
+	r.stalled = r.potential > 0 && flat >= stallReadings;
+	return r;
+}
+
+void ExclusionProgressTracker::reset() {
+	last = -1;
+	flat = 0;
+}
+
 std::string describe(const Snapshot& snapshot, int expectedTeamSize) {
 	std::vector<Condition> conditions = evaluate(snapshot, expectedTeamSize);
 	std::map<ConditionType, int> counts = countByType(conditions);
@@ -274,6 +296,29 @@ std::string describe(const Snapshot& snapshot, int expectedTeamSize) {
 		              p.shardsOnServer > 0 && p.shardsMovingOff == 0 ? "  nothing is moving off this server" : "");
 	}
 	return out;
+}
+
+Future<std::string> exclusionFingerprint(Database cx) {
+	Transaction tr(cx);
+	while (true) {
+		Error err;
+		try {
+			tr.setOption(FDBTransactionOptions::READ_SYSTEM_KEYS);
+			tr.setOption(FDBTransactionOptions::READ_LOCK_AWARE);
+			std::string fingerprint;
+			for (const KeyRangeRef& range :
+			     { excludedServersKeys, failedServersKeys, excludedLocalityKeys, failedLocalityKeys }) {
+				RangeResult rows = co_await tr.getRange(range, CLIENT_KNOBS->TOO_MANY);
+				for (const auto& kv : rows) {
+					fingerprint += kv.key.toString() + "\n";
+				}
+			}
+			co_return fingerprint;
+		} catch (Error& e) {
+			err = e;
+		}
+		co_await tr.onError(err);
+	}
 }
 
 Future<Snapshot> readSnapshot(Database cx) {
@@ -454,6 +499,46 @@ TEST_CASE("/fdbserver/DDStateView/potentialAndBlocked") {
 	snap.shards = { shard("a", "d", { 1, 2, 3 }) };
 	ASSERT_EQ(ddstate::exclusionPotential(snap), 0);
 	ASSERT(ddstate::blockedReason(snap, 99) == ddstate::BlockedReason::None);
+	return Void();
+}
+
+TEST_CASE("/fdbserver/DDStateView/exclusionProgressTracker") {
+	ddstate::Snapshot snap;
+	snap.servers = { server(1), server(2), server(3), server(4, /*excluded=*/true) };
+	snap.shards = { shard("a", "b", { 1, 2, 4 }), shard("b", "c", { 1, 3, 4 }), shard("c", "d", { 1, 2, 3 }) };
+	ddstate::ExclusionProgressTracker tracker;
+	// The first reading has nothing to compare with; equal readings count; two flat readings reach a limit of two.
+	ddstate::ExclusionProgressTracker::Reading r = tracker.update(snap, 3, 2);
+	ASSERT_EQ(r.potential, 2);
+	ASSERT_EQ(r.flatReadings, 0);
+	ASSERT(!r.stalled);
+	r = tracker.update(snap, 3, 2);
+	ASSERT_EQ(r.flatReadings, 1);
+	ASSERT(!r.stalled);
+	r = tracker.update(snap, 3, 2);
+	ASSERT_EQ(r.flatReadings, 2);
+	ASSERT(r.stalled);
+	ASSERT(r.reason == ddstate::BlockedReason::NoMoveInFlight);
+	// A fall is progress: the count starts again.
+	snap.shards[0] = shard("a", "b", { 1, 2, 3 });
+	r = tracker.update(snap, 3, 2);
+	ASSERT_EQ(r.potential, 1);
+	ASSERT_EQ(r.flatReadings, 0);
+	ASSERT(!r.stalled);
+	// A rise is new work, not a stall.
+	snap.shards[0] = shard("a", "b", { 1, 2, 4 });
+	r = tracker.update(snap, 3, 2);
+	ASSERT_EQ(r.potential, 2);
+	ASSERT_EQ(r.flatReadings, 0);
+	// Done: zero potential is never stalled and resets the count.
+	snap.shards = { shard("a", "d", { 1, 2, 3 }) };
+	r = tracker.update(snap, 3, 2);
+	ASSERT_EQ(r.potential, 0);
+	ASSERT(!r.stalled);
+	ASSERT(r.reason == ddstate::BlockedReason::None);
+	snap.shards = { shard("a", "b", { 1, 2, 4 }), shard("b", "d", { 1, 2, 3 }) };
+	r = tracker.update(snap, 3, 2);
+	ASSERT_EQ(r.flatReadings, 0);
 	return Void();
 }
 

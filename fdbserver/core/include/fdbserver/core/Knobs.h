@@ -398,6 +398,9 @@ public:
 	int DD_TEAMS_INFO_PRINT_INTERVAL;
 	int DD_TEAMS_INFO_PRINT_YIELD_COUNT;
 	int DD_TEAM_ZERO_SERVER_LEFT_LOG_DELAY;
+	bool DD_EXCLUSION_PROGRESS_TRACE; // trace the exclusion potential and blocked reason of excluded or failed servers, read from the keys
+	double DD_EXCLUSION_PROGRESS_INTERVAL; // seconds between readings, only while an exclusion exists
+	int DD_EXCLUSION_PROGRESS_STALL_READINGS; // successive readings with the same positive potential that raise a warning
 	int DD_STORAGE_WIGGLE_PAUSE_THRESHOLD; // How many unhealthy relocations are ongoing will pause storage wiggle
 	int DD_STORAGE_WIGGLE_STUCK_THRESHOLD; // How many times bestTeamStuck accumulate will pause storage wiggle
 	int64_t

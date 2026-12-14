@@ -38,6 +38,7 @@
 #include "fdbserver/core/BackupPartitionMap.h"
 #include "fdbserver/core/BulkDumpUtil.h"
 #include "fdbserver/core/BulkLoadUtil.h"
+#include "fdbserver/core/DDStateView.h"
 #include "fdbserver/datadistributor/DataDistributor.h"
 #include "DDSharedContext.h"
 #include "DDTeamCollection.h"
@@ -258,6 +259,69 @@ Future<Void> remoteRecovered(Reference<AsyncVar<ServerDBInfo> const> db) {
 // On value=1, computes the user keyspace partitions and writes them to backupPartitionListKey.
 // On value=2, clears backupPartitionListKey.
 // In both cases the request key is cleared in the same commit.
+// Periodically reads the placement keys (not the DD's memory) and traces how far each exclusion has got. Runs only while some
+// server or locality is excluded or failed; a failed read is traced and tried again, never fatal.
+Future<Void> traceExclusionProgress(Database cx, int expectedTeamSize, UID ddId) {
+	constexpr int maxServersTraced = 20;
+	constexpr int settledRescanIntervals = 10;
+	ddstate::ExclusionProgressTracker tracker;
+	std::string lastFingerprint;
+	bool settled = false; // the last reading found nothing left to move
+	int intervalsSinceScan = 0;
+	while (true) {
+		co_await delay(SERVER_KNOBS->DD_EXCLUSION_PROGRESS_INTERVAL);
+		Error err;
+		try {
+			const std::string fingerprint = co_await ddstate::exclusionFingerprint(cx);
+			if (fingerprint.empty()) {
+				tracker.reset();
+				lastFingerprint.clear();
+				settled = false;
+				continue;
+			}
+			// Servers often stay excluded for good: once nothing is left to move, scan again only when the set changes or
+			// after a while, not every interval.
+			if (settled && fingerprint == lastFingerprint && ++intervalsSinceScan < settledRescanIntervals) {
+				continue;
+			}
+			intervalsSinceScan = 0;
+			lastFingerprint = fingerprint;
+			ddstate::Snapshot snapshot = co_await ddstate::readSnapshot(cx);
+			ddstate::ExclusionProgressTracker::Reading r =
+			    tracker.update(snapshot, expectedTeamSize, SERVER_KNOBS->DD_EXCLUSION_PROGRESS_STALL_READINGS);
+			settled = r.potential == 0;
+			std::vector<ddstate::ExclusionProgress> servers = ddstate::exclusionProgress(snapshot);
+			TraceEvent(r.stalled ? SevWarn : SevInfo, "DDExclusionProgress", ddId)
+			    .detail("Potential", r.potential)
+			    .detail("Blocked", ddstate::toString(r.reason))
+			    .detail("FlatReadings", r.flatReadings)
+			    .detail("Stalled", r.stalled)
+			    .detail("Servers", servers.size())
+			    .detail("Shards", snapshot.shards.size())
+			    .detail("ReadVersionBegin", snapshot.readVersionBegin)
+			    .detail("ReadVersionEnd", snapshot.readVersionEnd);
+			for (int i = 0; i < servers.size() && i < maxServersTraced; i++) {
+				const ddstate::ExclusionProgress& p = servers[i];
+				TraceEvent("DDExclusionProgressServer", ddId)
+				    .detail("Server", p.server)
+				    .detail("Address", p.address.toString())
+				    .detail("Failed", p.failed)
+				    .detail("ShardsOnServer", p.shardsOnServer)
+				    .detail("ShardsMovingOff", p.shardsMovingOff)
+				    .detail("ShardsNotMoving", p.shardsNotMoving)
+				    .detail("DataMoves", p.dataMovesTouching);
+			}
+			continue;
+		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled) {
+				throw;
+			}
+			err = e;
+		}
+		TraceEvent(SevWarn, "DDExclusionProgressReadFailed", ddId).error(err);
+	}
+}
+
 Future<Void> monitorBackupPartitionRequired(Database cx, KeyRangeMap<ShardTrackedData>* shards, UID ddId) {
 	// The partition computation can wait arbitrarily long on shard-metrics tracking, so it runs OUTSIDE any
 	// transaction to avoid transaction_too_old. A short re-read in the write transaction protects against
@@ -3293,6 +3357,9 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 
 			actors.push_back(self->pollMoveKeysLock());
 			actors.push_back(monitorBackupPartitionRequired(self->txnProcessor->context(), &shards, self->ddId));
+			if (SERVER_KNOBS->DD_EXCLUSION_PROGRESS_TRACE) {
+				actors.push_back(traceExclusionProgress(self->txnProcessor->context(), replicaSize, self->ddId));
+			}
 
 			self->context->tracker = makeDDShardTracker(DataDistributionTrackerInitParams{
 			    .db = self->txnProcessor,
