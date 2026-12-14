@@ -35,6 +35,9 @@ TLC binds a local port, which some sandboxes forbid. The module for `X.cfg` or `
 
 ## Verdicts
 
+All 74 configurations in this directory were run again on a second machine (Linux, Java 11, the same TLC 2.19 jar, 12 runs in parallel with a 2 GB heap each, commit `389ff1b765`) and every verdict matches the table below: 40 violated, 34 pass. Six runs failed with parse errors when run in parallel and agreed when rerun alone. This is a reproduction by the author in another environment, not an independent review.
+
+
 Reproduced with `check.sh` on 2026-12-10 (TLC 2.19, one worker, 900 s limit per configuration). A configuration marked "demonstrates" is
 expected to fail: it keeps a failure mode in view or acts as a negative control.
 
