@@ -131,14 +131,17 @@ BlockedReason blockedReason(const Snapshot& snapshot, int expectedTeamSize = 0);
 // A short human-readable report: totals, a count per condition type, and one line per excluded server.
 std::string describe(const Snapshot& snapshot, int expectedTeamSize = 0);
 
-// Counts successive readings of the exclusion potential that show no progress. A reading counts as no progress when the
-// potential is positive and equal to the previous one; a fall, a rise (new work) or zero starts the count again.
+// Counts successive readings that show no progress, in two ways. flatReadings: the potential is positive and equal to the previous
+// one (a fall, a rise or zero starts the count again). noMoveReadings: the potential is positive and no shard with an excluded or
+// failed source has a destination without it; this does not depend on the potential being steady, which it is not while shards are
+// still splitting. A reading is stalled when either count reaches the limit.
 struct ExclusionProgressTracker {
 	struct Reading {
 		int64_t potential = 0;
 		BlockedReason reason = BlockedReason::None;
 		int flatReadings = 0; // successive readings with the same positive potential
-		bool stalled = false; // flatReadings has reached the limit
+		int noMoveReadings = 0; // successive readings with the potential positive and nothing moving off
+		bool stalled = false; // either count has reached the limit
 	};
 	Reading update(const Snapshot& snapshot, int expectedTeamSize, int stallReadings);
 	void reset();
@@ -146,6 +149,7 @@ struct ExclusionProgressTracker {
 private:
 	int64_t last = -1;
 	int flat = 0;
+	int noMove = 0;
 };
 
 // One small transaction: the keys of every excluded or failed server and locality joined into one string; empty when there is

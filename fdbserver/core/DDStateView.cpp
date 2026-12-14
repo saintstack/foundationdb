@@ -246,15 +246,18 @@ ExclusionProgressTracker::Reading ExclusionProgressTracker::update(const Snapsho
 	} else {
 		flat = (last >= 0 && r.potential == last) ? flat + 1 : 0;
 		last = r.potential;
+		noMove = r.reason == BlockedReason::NoMoveInFlight ? noMove + 1 : 0;
 	}
 	r.flatReadings = flat;
-	r.stalled = r.potential > 0 && flat >= stallReadings;
+	r.noMoveReadings = noMove;
+	r.stalled = r.potential > 0 && (flat >= stallReadings || noMove >= stallReadings);
 	return r;
 }
 
 void ExclusionProgressTracker::reset() {
 	last = -1;
 	flat = 0;
+	noMove = 0;
 }
 
 std::string describe(const Snapshot& snapshot, int expectedTeamSize) {
@@ -505,7 +508,10 @@ TEST_CASE("/fdbserver/DDStateView/potentialAndBlocked") {
 TEST_CASE("/fdbserver/DDStateView/exclusionProgressTracker") {
 	ddstate::Snapshot snap;
 	snap.servers = { server(1), server(2), server(3), server(4, /*excluded=*/true) };
-	snap.shards = { shard("a", "b", { 1, 2, 4 }), shard("b", "c", { 1, 3, 4 }), shard("c", "d", { 1, 2, 3 }) };
+	// Both shards on the excluded server are on their way off, so only the flat count can stall here.
+	snap.shards = { shard("a", "b", { 1, 2, 4 }, { 1, 2, 3 }),
+		            shard("b", "c", { 1, 3, 4 }, { 1, 2, 3 }),
+		            shard("c", "d", { 1, 2, 3 }) };
 	ddstate::ExclusionProgressTracker tracker;
 	// The first reading has nothing to compare with; equal readings count; two flat readings reach a limit of two.
 	ddstate::ExclusionProgressTracker::Reading r = tracker.update(snap, 3, 2);
@@ -518,7 +524,8 @@ TEST_CASE("/fdbserver/DDStateView/exclusionProgressTracker") {
 	r = tracker.update(snap, 3, 2);
 	ASSERT_EQ(r.flatReadings, 2);
 	ASSERT(r.stalled);
-	ASSERT(r.reason == ddstate::BlockedReason::NoMoveInFlight);
+	ASSERT_EQ(r.noMoveReadings, 0);
+	ASSERT(r.reason == ddstate::BlockedReason::None);
 	// A fall is progress: the count starts again.
 	snap.shards[0] = shard("a", "b", { 1, 2, 3 });
 	r = tracker.update(snap, 3, 2);
@@ -539,6 +546,24 @@ TEST_CASE("/fdbserver/DDStateView/exclusionProgressTracker") {
 	snap.shards = { shard("a", "b", { 1, 2, 4 }), shard("b", "d", { 1, 2, 3 }) };
 	r = tracker.update(snap, 3, 2);
 	ASSERT_EQ(r.flatReadings, 0);
+
+	// Splits make the potential jitter, so it is never flat; nothing leaving the server is still a stall.
+	tracker.reset();
+	snap.shards = { shard("a", "b", { 1, 2, 4 }), shard("b", "d", { 1, 2, 3 }) };
+	r = tracker.update(snap, 3, 2);
+	ASSERT_EQ(r.noMoveReadings, 1);
+	ASSERT(!r.stalled);
+	snap.shards = { shard("a", "b", { 1, 2, 4 }), shard("b", "c", { 1, 3, 4 }), shard("c", "d", { 1, 2, 3 }) };
+	r = tracker.update(snap, 3, 2);
+	ASSERT_EQ(r.flatReadings, 0);
+	ASSERT_EQ(r.noMoveReadings, 2);
+	ASSERT(r.stalled);
+	// A shard on its way off the server ends the stall even though the potential did not change.
+	snap.shards[0].dest = { UID(1, 1), UID(2, 2), UID(3, 3) };
+	snap.shards[1].dest = { UID(1, 1), UID(2, 2), UID(3, 3) };
+	r = tracker.update(snap, 3, 2);
+	ASSERT_EQ(r.noMoveReadings, 0);
+	ASSERT(!r.stalled);
 	return Void();
 }
 
