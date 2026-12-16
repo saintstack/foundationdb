@@ -1504,6 +1504,35 @@ int DDQueue::getUnhealthyRelocationCount() const {
 	return unhealthyRelocations;
 }
 
+// queueMap and inFlight keep the latest request for each range after the work has gone, so an entry counts only while the queue
+// itself would treat it as live: waiting in fetchingSourcesQueue or in its first source's queue, or with a running actor.
+std::vector<QueuedRelocation> DDQueue::getRelocations(int minPriority) {
+	std::vector<QueuedRelocation> out;
+	auto queued = queueMap.ranges();
+	for (auto it = queued.begin(); it != queued.end(); ++it) {
+		const RelocateData& rd = it->value();
+		if (rd.priority < minPriority) {
+			continue;
+		}
+		bool live = fetchingSourcesQueue.contains(rd);
+		if (!live && !rd.src.empty()) {
+			auto sourceQueue = queue.find(rd.src.front());
+			live = sourceQueue != queue.end() && sourceQueue->second.contains(rd);
+		}
+		if (live) {
+			out.push_back(QueuedRelocation{ it->range(), rd.priority, rd.healthPriority, rd.startTime, rd.randomId, false });
+		}
+	}
+	auto running = inFlight.ranges();
+	for (auto it = running.begin(); it != running.end(); ++it) {
+		const RelocateData& rd = it->value();
+		if (rd.priority >= minPriority && inFlightActors.liveActorAt(it->range().begin)) {
+			out.push_back(QueuedRelocation{ it->range(), rd.priority, rd.healthPriority, rd.startTime, rd.randomId, true });
+		}
+	}
+	return out;
+}
+
 // Cancel existing relocation if exists, and serialize all concurrent relocations
 Future<Void> cancelDataMove(class DDQueue* self, KeyRange range, const DDEnabledState* ddEnabledState) {
 	std::vector<Future<Void>> cleanup;

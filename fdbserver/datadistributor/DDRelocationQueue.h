@@ -26,11 +26,24 @@
 #include "DataDistribution.h"
 #include "MovingWindow.h"
 
+// A relocation the queue holds: waiting to launch, or running.
+struct QueuedRelocation {
+	KeyRange keys;
+	int priority = -1; // the largest of the request's priority and the boundary and health priorities it absorbed
+	int healthPriority = -1; // -1 unless a health (repair) request is part of the entry
+	double startTime = -1; // when the oldest request folded into the entry was queued
+	UID traceId;
+	bool inFlight = false;
+};
+
 // send request/signal to DDRelocationQueue through interface
 // call synchronous method from components outside DDRelocationQueue
 class IDDRelocationQueue : public ReferenceCounted<IDDRelocationQueue> {
 public:
 	virtual int getUnhealthyRelocationCount() const = 0;
+	// The relocations of at least `minPriority` that are waiting or running now, one entry per key range of the queue's maps.
+	// Changes nothing. Not const only because the running test, KeyRangeActorMap::liveActorAt, is not.
+	virtual std::vector<QueuedRelocation> getRelocations(int minPriority) = 0;
 	// Runs the queue; the future fails when the queue does.
 	virtual Future<Void> run(Reference<AsyncVar<bool>> processingUnhealthy,
 	                         Reference<AsyncVar<bool>> processingWiggle,
@@ -411,6 +424,7 @@ public:
 	Future<Void> periodicalRefreshCounter();
 
 	int getUnhealthyRelocationCount() const override;
+	std::vector<QueuedRelocation> getRelocations(int minPriority) override;
 	Future<Void> run(Reference<AsyncVar<bool>> processingUnhealthy,
 	                 Reference<AsyncVar<bool>> processingWiggle,
 	                 FutureStream<Promise<int>> getUnhealthyRelocationCount,

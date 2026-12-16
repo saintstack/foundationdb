@@ -101,6 +101,10 @@ struct HarnessResult {
 	int ordinaryDoneAtUrgentEnd = 0; // ordinary moves finished when the last urgent move finished
 	double ordinaryMaxFinishWait = 0; // longest any ordinary move waited for the finish stage
 	int urgentCompleted = 0;
+	int viewSamples = 0; // samples at which getRelocations was compared with the queue's own counters
+	// Mismatches that persist into the next sample: a relocation whose actor finished but whose completion the queue has not yet
+	// processed is counted by activeRelocations and not by the accessor for the moment between the two.
+	int viewInFlightMismatches = 0, viewQueuedMismatches = 0;
 };
 
 Key shardKey(int i) {
@@ -421,6 +425,7 @@ Future<Void> serveAverageShardBytes(FakeCluster* cluster, FutureStream<Promise<i
 }
 
 Future<Void> sample(FakeCluster* cluster, HarnessResult* result) {
+	bool viewInFlightDiffered = false, viewQueuedDiffered = false;
 	while (true) {
 		co_await delay(1.0);
 		result->peakMoving = std::max(result->peakMoving, cluster->moving);
@@ -433,6 +438,17 @@ Future<Void> sample(FakeCluster* cluster, HarnessResult* result) {
 		result->peakInFlight = std::max<int>(result->peakInFlight, queue->activeRelocations);
 		result->peakFetchedUnfinished = std::max<int>(result->peakFetchedUnfinished, queue->fetchKeysComplete.size());
 		result->peakQueued = std::max<int>(result->peakQueued, queue->queuedRelocations);
+		int viewInFlight = 0, viewQueued = 0;
+		for (auto const& e : queue->getRelocations(0)) {
+			(e.inFlight ? viewInFlight : viewQueued)++;
+		}
+		result->viewSamples++;
+		bool inFlightDiffers = viewInFlight != queue->activeRelocations;
+		bool queuedDiffers = viewQueued != queue->queuedRelocations;
+		result->viewInFlightMismatches += inFlightDiffers && viewInFlightDiffered;
+		result->viewQueuedMismatches += queuedDiffers && viewQueuedDiffered;
+		viewInFlightDiffered = inFlightDiffers;
+		viewQueuedDiffered = queuedDiffers;
 		if (cluster->restarted) {
 			result->peakInFlightAfterRestart =
 			    std::max<int>(result->peakInFlightAfterRestart, queue->activeRelocations);
@@ -789,6 +805,9 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Smoke") {
 	HarnessResult r = co_await runHarness(p);
 	report("Smoke", p, r);
 	ASSERT_EQ(r.completed, p.numMoves);
+	ASSERT_GT(r.viewSamples, 0);
+	ASSERT_EQ(r.viewInFlightMismatches, 0);
+	ASSERT_EQ(r.viewQueuedMismatches, 0);
 }
 
 TEST_CASE("/DataDistribution/DDQueue/Harness/Scale/HealthyFinish") {
@@ -869,6 +888,8 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Restart/Smoke") {
 	HarnessResult r = co_await runHarness(p);
 	report("Restart/Smoke", p, r);
 	ASSERT_EQ(r.completed, p.numMoves);
+	ASSERT_EQ(r.viewInFlightMismatches, 0);
+	ASSERT_EQ(r.viewQueuedMismatches, 0);
 }
 
 // A DD restart while the finish stage is slow: how many moves are persisted, and how many the new queue cancels.
@@ -1218,6 +1239,9 @@ TEST_CASE("/DataDistribution/DDQueue/Harness/Supersede/Smoke") {
 		ASSERT_EQ(r.completed, p.numMoves);
 		if (impl == 0) {
 			ASSERT(r.cancelsAfterRestart > 0);
+			ASSERT_GT(r.viewSamples, 0);
+			ASSERT_EQ(r.viewInFlightMismatches, 0);
+			ASSERT_EQ(r.viewQueuedMismatches, 0);
 		}
 	}
 }
