@@ -182,7 +182,7 @@ candidates, not yet part of the specifications:
 
 The potential is a number that must not rise: under-replication weighted by the redundancy deficit first, then bytes left on excluded
 servers, then imbalance. "Stuck" is a flat potential while work is available, and raises the blocking reason. It must be chosen so it
-cannot oscillate or be gamed; that choice is an open question.
+cannot oscillate or be gamed; that choice is an open question. A potential counted in replicas rises when a range splits (one replica becomes one on each half), so it can oscillate while shards split `(measured: Reconciler.tla with a split, RS_count.cfg; and the first pod run, where the shard count moved by a few hundred between readings)`; weighting each replica by its range's bytes conserves it under a split `(measured: RS.cfg)`. Today's `exclusionPotential` counts shards, not bytes. Not modelled: writes that grow a range, a split of a range with a move in flight, and a removal that lowers the potential by destroying data (that is `Removal.tla`).
 
 ### Controllers
 

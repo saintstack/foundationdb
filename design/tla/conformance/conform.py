@@ -134,6 +134,8 @@ def render(owners, names, trace):
     out.append("CServers == " + tset(servers))
     out.append("CRanges == " + tset(ranges))
     out.append("DInit == " + " @@ ".join("(%s :> %s)" % (s(r), tset(owners[r])) for r in ranges))
+    out.append("CSpare == {}")
+    out.append("CWeight == [r \\in CRanges |-> 1]")
     out.append("Trace == <<" + ",\n  ".join(rec(t) for t in trace) + ">>")
     out.append("====")
     return "\n".join(out) + "\n"
@@ -144,6 +146,9 @@ CONSTANTS
     Servers <- CServers
     Ranges <- CRanges
     InitOwners <- DInit
+    SpareRanges <- CSpare
+    MaxSplits = 0
+    InitWeight <- CWeight
     K = 3
     Budget = %d
     MaxFailures = 0
