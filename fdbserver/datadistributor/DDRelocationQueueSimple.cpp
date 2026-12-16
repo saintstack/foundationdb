@@ -87,6 +87,8 @@ public:
 		return n;
 	}
 
+	std::vector<QueuedRelocation> getRelocations(int minPriority) override { return {}; }
+
 	Reference<AsyncVar<bool>> getPipelineFull() const override { return pipelineFull; }
 
 	Future<Void> run(Reference<AsyncVar<bool>> processingUnhealthy,
