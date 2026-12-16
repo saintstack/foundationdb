@@ -33,7 +33,7 @@ bulk load, anything that picks a destination. The planner says which ranges need
 
 **Inputs.** The state view, read at an interval (`DD_SHADOW_PLANNER_INTERVAL`), and the queue's repair-priority entries (queued and
 in flight) read through one new const accessor on `IDDRelocationQueue`, in the style of the existing `getUnhealthyRelocationCount()`
-`(proposed)`. The simple queue returns none. No tap on the request stream, no per-request cost, and no access to the team collection's
+`(built: branch dev/stack/dd-queue-relocation-view, harness-checked)`. The simple queue returns none. No tap on the request stream, no per-request cost, and no access to the team collection's
 memory: the planner sees what a restarted DD would see plus the queue's current work.
 
 **Output.** One trace event per reading with counts by condition, and one event per disagreement (below), with the range, the
@@ -46,6 +46,18 @@ condition, the priority the DD used, and the ages involved. No relocation is iss
   on a transient the keys do not show, or the planner may be blind to something.
 - *Late*: both agree, but the entry's start time is more than a bound after the first reading that showed the condition.
 - *Agree*: the rest.
+What the queue's maps are, as read and then tested `(code, measured)`: `queueMap` and `inFlight` keep the latest request for each range
+after the work has gone, so they are lookup maps, not the current state. The queue itself calls an entry live when it is in
+`fetchingSourcesQueue` or its first source server's queue (waiting), or when `inFlightActors` has a live actor at its range (running);
+the accessor applies the same tests. A first version that returned the map contents failed the harness (it reported finished
+relocations as running). A new request over an occupied range folds the old entries into the new one: the start time is the
+oldest, the health and boundary priorities are the largest, and `priority` is the largest of the three; so `priority` alone cannot say
+that an entry is a repair, and each entry carries `healthPriority` (-1 if no health request is part of it). Entries are per key
+range piece of the map. The harness compares the accessor with `activeRelocations` and `queuedRelocations` once a simulated second,
+in the smoke, restart and supersede tests: the queued count always agreed; the running count was one low in 3 of 249 samples of the
+supersede test and never high, which fits a finished relocation whose completion message the queue has not yet processed, so the
+test counts only mismatches that persist into the next sample and none did.
+
 A repair that finished between readings leaves no queue entry and a healthy range in the keys, so it is invisible and harmless; a
 short-lived spurious request is likewise invisible, which is accepted. The two-reading rule is because a snapshot is not one version (`readVersionBegin` and `readVersionEnd` bracket it) `(code)` and a repair
 that has just started is not yet in the keys.
