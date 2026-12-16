@@ -1,0 +1,91 @@
+# Shadow planner (stage S2 of the reconciler path)
+
+Status: draft for discussion, not built. Nothing here changes behaviour. Claims are tagged `(code)`, `(measured)`, `(inferred)` and
+`(proposed)` as in `design/dd-reconciler.md`, whose stage S2 this expands.
+
+## Objective
+
+Run a level-triggered planner beside today's relocation queue, with no authority, and measure where its judgement of what needs
+repair differs from what the data distributor (DD) actually asked for. The result is evidence for or against replacing the
+event-driven path, collected on real and simulated clusters before any cutover (S4).
+
+## What exists to build on
+
+- A read-only typed view of the system keyspace that takes no lock and writes nothing: servers, shards with source and destination
+  lists, persisted data moves, and conditions such as `UnderReplicated`, `OnExcludedServer`, `NoSource`, `MoveWithoutDataMove`
+  (`fdbserver/core/DDStateView.h`) `(code)`.
+- The queue behind an interface, `IDDRelocationQueue`, with a second implementation selectable by a knob (`DD_RELOCATION_QUEUE_IMPLEMENTATION`),
+  usable only in the test harness `(code)`.
+- A stream of `RelocateShard` requests into the queue from the team trackers (health priorities), the shard tracker (split and merge),
+  the rebalancers and the wiggle `(code, agent read)`. This stream is what the real DD decided.
+- A scale harness with real DD components over fakes, and TLA+ models of the move lifecycle and of exclusion progress.
+
+## Scope of the first slice
+
+Repair only: shards with too few live sources, shards with a source on a failed or excluded server, and shards with a source on a
+server the DD marks undesired. These are the health priorities (`PRIORITY_TEAM_*`, `PRIORITY_TEAM_CONTAINS_UNDESIRED_SERVER`,
+`PRIORITY_POPULATE_REGION`). Not in the first slice: split and merge, rebalancing by disk or read load, the wiggle's choice of server,
+bulk load, anything that picks a destination. The planner says which ranges need repair and why, not where to put them.
+
+## Design
+
+**Inputs.** The state view, read at an interval (`DD_SHADOW_PLANNER_INTERVAL`), plus the set of `RelocateShard` requests the DD
+issued since the last reading, tapped where they enter the queue `(proposed)`. No access to the team collection's memory: the planner
+sees what a restarted DD would see, which is the point of the design.
+
+**Output.** One trace event per reading with counts by condition, and one event per disagreement (below), with the range, the
+condition, the priority the DD used, and the ages involved. No relocation is issued `(proposed)`.
+
+**Agreement.** Take two successive readings. For each range:
+- *Missed*: the planner flags a repair condition in both readings, and no repair-priority `RelocateShard` covered the range between
+  them or in the following window, and the range has no destination. The DD may be stalled or not have noticed.
+- *Spurious*: the DD issued a repair-priority relocation for a range the planner sees as healthy in both readings. The DD may be
+  acting on a transient the keys do not show, or the planner may be blind to something.
+- *Late*: both agree, but the DD's request came more than a bound after the first reading that showed the condition.
+- *Agree*: the rest.
+The two-reading rule is because a snapshot is not one version (`readVersionBegin` and `readVersionEnd` bracket it) `(code)` and a repair
+that has just started is not yet in the keys.
+
+**Knobs** (all default off) `(proposed)`: `DD_SHADOW_PLANNER`, `DD_SHADOW_PLANNER_INTERVAL`, `DD_SHADOW_PLANNER_MAX_EVENTS`.
+
+## Known limits that shape the design
+
+- **Persisted shards are fewer than the DD's shards.** A split boundary is persisted only when a move commits `(code)`. On a real
+  single-machine cluster the DD reported 68,498 partitions while the keys held 23,969 to 29,956 boundaries during the first run
+  `(measured)`; after a drain they reached 68,498 `(measured)`. A planner built on the keys judges coarser ranges than the DD acts on;
+  a `RelocateShard` for a sub-range must be matched to the persisted shard that contains it.
+- **Scan cost.** A full scan of 68,498 persisted shards took a median 0.43 s, at most 1.4 s, while the DD was loaded, and up to 17.7 s
+  when the DD process was saturated `(measured)`. At 1.4 million shards, an order of magnitude more, the scan has to be paged and
+  rate-limited `(inferred)`; the first slice reads at a long interval (tens of seconds) and skips the scan when nothing could have
+  changed, as the exclusion trace does with its fingerprint.
+- **No destination logic.** The planner cannot say a destination is wrong. Disagreements about where a move goes are out of scope.
+- **Failure detection is not in the keys.** The DD detects a dead server with its failure monitor; the keys show it only once the
+  server list or an exclusion changes. A *Missed* flag therefore cannot appear for a server that is down but not yet excluded, and a
+  *Spurious* flag can: the planner sees only what was written. First slice: failed and excluded servers only, as in the exclusion
+  trace `(inferred)`.
+- **Locality exclusions** are not resolved to servers by the view `(code)`.
+
+## Success criteria
+
+The slice is useful if, on the harness and in simulation with kills, exclusions and restarts, and on one real cluster:
+1. every disagreement class is explained by a named limit above or by a real defect, none is unexplained;
+2. a seeded defect (for example the failed-locality gap, or a stalled exclusion) is reported as *Missed* within a bounded number of
+   readings;
+3. the planner's CPU and the extra keys it reads are bounded and reported.
+It is abandoned or reshaped if disagreements are dominated by the keys' coarseness and the failure-detection gap, because then the
+keys are not a sufficient basis for the design and the argument for a keyspace-driven reconciler needs revisiting.
+
+## Testing
+
+A simulation workload that runs the planner with the knob on during `ExcludeIncludeStorageServers`, attrition and
+restarts, asserts no `SevError`, and reports disagreement counts; a harness test that seeds a shard with no destination and a
+failed source and checks a *Missed* event; a replay of a recorded `RelocateShard` log against recorded snapshots (the harness already
+records an op log for the conformance replay) `(proposed)`.
+
+## Questions for the owner
+
+- Is the tap on the `RelocateShard` stream acceptable (one added callback on a hot path, off by default), or should the shadow planner
+  read only trace events?
+- Which real cluster, and for how long, is acceptable for the shadow run?
+- Should the first slice include the wiggle's moves, since they are the only repair-priority moves the keys cannot explain
+  (the wiggle's mark is in memory)?
