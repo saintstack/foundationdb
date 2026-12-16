@@ -16,8 +16,10 @@ event-driven path, collected on real and simulated clusters before any cutover (
   (`fdbserver/core/DDStateView.h`) `(code)`.
 - The queue behind an interface, `IDDRelocationQueue`, with a second implementation selectable by a knob (`DD_RELOCATION_QUEUE_IMPLEMENTATION`),
   usable only in the test harness `(code)`.
-- A stream of `RelocateShard` requests into the queue from the team trackers (health priorities), the shard tracker (split and merge),
-  the rebalancers and the wiggle `(code, agent read)`. This stream is what the real DD decided.
+- What the real DD decided is held by the queue itself: `DDQueue` keeps a key-range map of the relocations waiting (`queueMap`) and one
+  of those running (`inFlight`), each entry a `RelocateData` with the range, priority, health priority, reason, start time and trace id
+  `(code: DDRelocationQueue.h)`. The requests arrive from the team trackers (health priorities), the shard tracker (split and merge), the
+  rebalancers and the wiggle `(code, agent read)`.
 - A scale harness with real DD components over fakes, and TLA+ models of the move lifecycle and of exclusion progress.
 
 ## Scope of the first slice
@@ -29,21 +31,23 @@ bulk load, anything that picks a destination. The planner says which ranges need
 
 ## Design
 
-**Inputs.** The state view, read at an interval (`DD_SHADOW_PLANNER_INTERVAL`), plus the set of `RelocateShard` requests the DD
-issued since the last reading, tapped where they enter the queue `(proposed)`. No access to the team collection's memory: the planner
-sees what a restarted DD would see, which is the point of the design.
+**Inputs.** The state view, read at an interval (`DD_SHADOW_PLANNER_INTERVAL`), and the queue's repair-priority entries (queued and
+in flight) read through one new const accessor on `IDDRelocationQueue`, in the style of the existing `getUnhealthyRelocationCount()`
+`(proposed)`. The simple queue returns none. No tap on the request stream, no per-request cost, and no access to the team collection's
+memory: the planner sees what a restarted DD would see plus the queue's current work.
 
 **Output.** One trace event per reading with counts by condition, and one event per disagreement (below), with the range, the
 condition, the priority the DD used, and the ages involved. No relocation is issued `(proposed)`.
 
 **Agreement.** Take two successive readings. For each range:
-- *Missed*: the planner flags a repair condition in both readings, and no repair-priority `RelocateShard` covered the range between
-  them or in the following window, and the range has no destination. The DD may be stalled or not have noticed.
-- *Spurious*: the DD issued a repair-priority relocation for a range the planner sees as healthy in both readings. The DD may be
-  acting on a transient the keys do not show, or the planner may be blind to something.
-- *Late*: both agree, but the DD's request came more than a bound after the first reading that showed the condition.
+- *Missed*: the planner flags a repair condition in both readings, and the queue holds no repair-priority entry covering the range in
+  either, and the range has no destination. The DD may be stalled or not have noticed.
+- *Spurious*: the queue holds a repair-priority entry for a range the planner sees as healthy in both readings. The DD may be acting
+  on a transient the keys do not show, or the planner may be blind to something.
+- *Late*: both agree, but the entry's start time is more than a bound after the first reading that showed the condition.
 - *Agree*: the rest.
-The two-reading rule is because a snapshot is not one version (`readVersionBegin` and `readVersionEnd` bracket it) `(code)` and a repair
+A repair that finished between readings leaves no queue entry and a healthy range in the keys, so it is invisible and harmless; a
+short-lived spurious request is likewise invisible, which is accepted. The two-reading rule is because a snapshot is not one version (`readVersionBegin` and `readVersionEnd` bracket it) `(code)` and a repair
 that has just started is not yet in the keys.
 
 **Knobs** (all default off) `(proposed)`: `DD_SHADOW_PLANNER`, `DD_SHADOW_PLANNER_INTERVAL`, `DD_SHADOW_PLANNER_MAX_EVENTS`.
@@ -79,13 +83,14 @@ keys are not a sufficient basis for the design and the argument for a keyspace-d
 
 A simulation workload that runs the planner with the knob on during `ExcludeIncludeStorageServers`, attrition and
 restarts, asserts no `SevError`, and reports disagreement counts; a harness test that seeds a shard with no destination and a
-failed source and checks a *Missed* event; a replay of a recorded `RelocateShard` log against recorded snapshots (the harness already
-records an op log for the conformance replay) `(proposed)`.
+failed source and checks a *Missed* event; a replay of a recorded op log against recorded snapshots (the harness already records an op log
+for the conformance replay) `(proposed)`.
 
 ## Questions for the owner
 
-- Is the tap on the `RelocateShard` stream acceptable (one added callback on a hot path, off by default), or should the shadow planner
-  read only trace events?
+- Is a const accessor on the queue interface acceptable (read-only, called only by the planner, off by default), or should the shadow
+  planner read only trace events? I read `DDQueue`'s coalescing of overlapping requests only in part; the entries' range and priority
+  need checking against it before relying on them.
 - Which real cluster, and for how long, is acceptable for the shadow run?
 - Should the first slice include the wiggle's moves, since they are the only repair-priority moves the keys cannot explain
   (the wiggle's mark is in memory)?
