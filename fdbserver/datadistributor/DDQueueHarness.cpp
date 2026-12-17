@@ -36,6 +36,7 @@
 #include "DataDistribution.h"
 #include "DataDistributionTeam.h"
 #include "DDRelocationQueue.h"
+#include "DDShadowPlanner.h"
 #include "DDTxnProcessor.h"
 #include "fdbserver/core/Knobs.h"
 #include "fdbserver/core/MoveKeys.h"
@@ -75,6 +76,7 @@ struct HarnessParams {
 	                           // continues until every move is done
 	double restartAt = 0; // > 0: replace the queue with a new one at this simulated time
 	double replaceInterval = 30.0; // after a restart, how often cancelled shards are asked for again
+	bool shadowPlanner = false; // compare a snapshot built from the fake's shards with the queue's view once a second
 };
 
 struct HarnessResult {
@@ -103,6 +105,7 @@ struct HarnessResult {
 	// Mismatches that persist into the next sample: a relocation whose actor finished but whose completion the queue has not yet
 	// processed is counted by activeRelocations and not by the accessor for the moment between the two.
 	int viewInFlightMismatches = 0, viewQueuedMismatches = 0;
+	int plannerReadings = 0, plannerNeedRepair = 0, plannerAttended = 0, plannerMissed = 0, plannerLate = 0, plannerSpurious = 0;
 };
 
 Key shardKey(int i) {
@@ -425,8 +428,28 @@ Future<Void> serveAverageShardBytes(FakeCluster* cluster, FutureStream<Promise<i
 	}
 }
 
+// The placement keys as the fake knows them: a shard that is not done sits on a team with an excluded server, a done one on a team
+// without; the queue is the only thing that says a move is wanted.
+ddstate::Snapshot snapshotOf(FakeCluster const& cluster) {
+	ddstate::Snapshot snap;
+	for (int i = 0; i < cluster.p.numServers; i++) {
+		ddstate::ServerView v;
+		v.id = cluster.servers[i];
+		v.excluded = i < cluster.p.excludedServers;
+		snap.servers.push_back(v);
+	}
+	for (int i = 0; i < cluster.p.numMoves; i++) {
+		ddstate::ShardView sv;
+		sv.range = KeyRangeRef(shardKey(i), shardKey(i + 1));
+		sv.src = cluster.shardDone[i] ? cluster.teams[cluster.p.excludedServers]->getServerIDs() : cluster.serversOf(i);
+		snap.shards.push_back(sv);
+	}
+	return snap;
+}
+
 Future<Void> sample(FakeCluster* cluster, HarnessResult* result) {
 	bool viewInFlightDiffered = false, viewQueuedDiffered = false;
+	ddshadow::ShadowPlanner planner;
 	while (true) {
 		co_await delay(1.0);
 		result->peakMoving = std::max(result->peakMoving, cluster->moving);
@@ -449,6 +472,15 @@ Future<Void> sample(FakeCluster* cluster, HarnessResult* result) {
 		result->viewQueuedMismatches += queuedDiffers && viewQueuedDiffered;
 		viewInFlightDiffered = inFlightDiffers;
 		viewQueuedDiffered = queuedDiffers;
+		if (cluster->p.shadowPlanner) {
+			ddshadow::Report rep = planner.update(snapshotOf(*cluster), queue->getRelocations(0), now(), cluster->p.teamSize, 1e9);
+			result->plannerReadings++;
+			result->plannerNeedRepair += rep.needRepair;
+			result->plannerAttended += rep.attended;
+			result->plannerMissed += rep.missed;
+			result->plannerLate += rep.late;
+			result->plannerSpurious += rep.spurious;
+		}
 		if (cluster->restarted) {
 			result->peakInFlightAfterRestart = std::max<int>(result->peakInFlightAfterRestart, queue->activeRelocations);
 		}
@@ -793,6 +825,23 @@ HarnessParams scaleParams(double finishSeconds, bool hold = false) {
 }
 
 } // namespace
+
+TEST_CASE("/DataDistribution/DDQueue/Harness/ShadowPlanner") {
+	HarnessParams p;
+	p.numServers = 60;
+	p.numMoves = 200;
+	p.excludedServers = 6;
+	p.shadowPlanner = true;
+	HarnessResult r = co_await runHarness(p);
+	report("ShadowPlanner", p, r);
+	ASSERT_EQ(r.completed, p.numMoves);
+	ASSERT_GT(r.plannerReadings, 1);
+	ASSERT_GT(r.plannerNeedRepair, 0);
+	ASSERT_EQ(r.plannerAttended, r.plannerNeedRepair); // the queue holds a repair relocation for every shard the keys show unrepaired
+	ASSERT_EQ(r.plannerMissed, 0);
+	ASSERT_EQ(r.plannerLate, 0);
+	ASSERT_EQ(r.plannerSpurious, 0);
+}
 
 TEST_CASE("/DataDistribution/DDQueue/Harness/Smoke") {
 	HarnessParams p;

@@ -44,6 +44,7 @@
 #include "DDTeamCollection.h"
 #include "DataDistribution.h"
 #include "DDRelocationQueue.h"
+#include "DDShadowPlanner.h"
 #include "NativeCdcBalancer.h"
 #include "NativeCdcRetagCleanup.h"
 #include "fdbserver/core/Knobs.h"
@@ -323,6 +324,55 @@ Future<Void> traceExclusionProgress(Database cx, int expectedTeamSize, UID ddId)
 			err = e;
 		}
 		TraceEvent(SevWarn, "DDExclusionProgressReadFailed", ddId).error(err);
+	}
+}
+
+// Periodically compares what the placement keys say needs repair with what the relocation queue holds, and traces the differences.
+// Observation only: it issues no relocation; a failed read is traced and tried again, never fatal. Each reading scans every
+// persisted shard.
+Future<Void> shadowPlanner(Database cx, Reference<IDDRelocationQueue> queue, int expectedTeamSize, UID ddId) {
+	ddshadow::ShadowPlanner planner;
+	while (true) {
+		co_await delay(SERVER_KNOBS->DD_SHADOW_PLANNER_INTERVAL);
+		Error err;
+		try {
+			const double scanStart = now();
+			ddstate::Snapshot snapshot = co_await ddstate::readSnapshot(cx);
+			const double scanSeconds = now() - scanStart;
+			ddshadow::Report r = planner.update(
+			    snapshot, queue->getRelocations(0), now(), expectedTeamSize, SERVER_KNOBS->DD_SHADOW_PLANNER_LATE_SECONDS);
+			TraceEvent(r.missed > 0 ? SevWarn : SevInfo, "DDShadowPlanner", ddId)
+			    .detail("Shards", r.shards)
+			    .detail("NeedRepair", r.needRepair)
+			    .detail("Moving", r.moving)
+			    .detail("Attended", r.attended)
+			    .detail("Missed", r.missed)
+			    .detail("Late", r.late)
+			    .detail("Spurious", r.spurious)
+			    .detail("QueueEntries", r.queueEntries)
+			    .detail("RepairEntries", r.repairEntries)
+			    .detail("ScanSeconds", scanSeconds)
+			    .detail("ReadVersionBegin", snapshot.readVersionBegin)
+			    .detail("ReadVersionEnd", snapshot.readVersionEnd);
+			for (int i = 0; i < r.disagreements.size() && i < SERVER_KNOBS->DD_SHADOW_PLANNER_MAX_EVENTS; i++) {
+				const ddshadow::Disagreement& d = r.disagreements[i];
+				TraceEvent(d.kind == ddshadow::Kind::Missed ? SevWarn : SevInfo, "DDShadowPlannerDisagreement", ddId)
+				    .detail("Kind", ddshadow::toString(d.kind))
+				    .detail("KeyBegin", d.range.begin)
+				    .detail("KeyEnd", d.range.end)
+				    .detail("Reason", d.reason)
+				    .detail("AgeSeconds", d.ageSeconds)
+				    .detail("Priority", d.priority)
+				    .detail("HealthPriority", d.healthPriority);
+			}
+			continue;
+		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled) {
+				throw;
+			}
+			err = e;
+		}
+		TraceEvent(SevWarn, "DDShadowPlannerReadFailed", ddId).error(err);
 	}
 }
 
@@ -3424,6 +3474,10 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 			                       .relocationConsumer = self->relocationConsumer.getFuture(),
 			                       .getShardMetrics = getShardMetrics,
 			                       .getTopKMetrics = getTopKShardMetrics });
+			if (SERVER_KNOBS->DD_SHADOW_PLANNER) {
+				actors.push_back(
+				    shadowPlanner(self->txnProcessor->context(), self->context->ddQueue, replicaSize, self->ddId));
+			}
 			actors.push_back(reportErrorsExcept(self->context->ddQueue->run(processingUnhealthy,
 			                                                 processingWiggle,
 			                                                 getUnhealthyRelocationCount.getFuture(),
