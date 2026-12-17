@@ -1,6 +1,6 @@
 # Shadow planner (stage S2 of the reconciler path)
 
-Status: draft for discussion, not built. Nothing here changes behaviour. Claims are tagged `(code)`, `(measured)`, `(inferred)` and
+Status: the first slice is built (branch `dev/stack/dd-shadow-planner`, on `dev/stack/dd-queue-relocation-view`; off by default; traces only); the rest is a draft for discussion. Nothing here changes behaviour. Claims are tagged `(code)`, `(measured)`, `(inferred)` and
 `(proposed)` as in `design/dd-reconciler.md`, whose stage S2 this expands.
 
 ## Objective
@@ -35,6 +35,22 @@ bulk load, anything that picks a destination. The planner says which ranges need
 in flight) read through one new const accessor on `IDDRelocationQueue`, in the style of the existing `getUnhealthyRelocationCount()`
 `(built: branch dev/stack/dd-queue-relocation-view, harness-checked)`. The simple queue returns none. No tap on the request stream, no per-request cost, and no access to the team collection's
 memory: the planner sees what a restarted DD would see plus the queue's current work.
+
+**Built `(code, measured)`.** `DDShadowPlanner` (`fdbserver/datadistributor/DDShadowPlanner.h` and `.cpp`) is a pure class over a
+snapshot, the queue's entries and the time; the DD actor `shadowPlanner` in `DataDistribution.cpp` feeds it, behind
+`DD_SHADOW_PLANNER` (default false, buggified on in simulation) with `DD_SHADOW_PLANNER_INTERVAL` (60 s), `DD_SHADOW_PLANNER_LATE_SECONDS`
+(120) and `DD_SHADOW_PLANNER_MAX_EVENTS` (20). It traces `DDShadowPlanner` per reading and `DDShadowPlannerDisagreement` per finding
+(`DDShadowPlannerReadFailed` on a failed read). A repair entry is one with a health priority other than healthy, redundant and wiggle,
+or the failed-team priority; any other queue entry does not count as attending a need. Reasons: `NoSource`, `UnderReplicated`,
+`UnknownSource`, `OnExcludedServer`, the same rules as the state view. Four unit tests (`/fdbserver/DDShadowPlanner/*`), one harness
+test against the real queue (`/DataDistribution/DDQueue/Harness/ShadowPlanner`: every shard the keys show unrepaired is covered, no
+Missed, Late or Spurious) and simulation seeds with the knob forced on at 5 s (`ExcludeIncludeStorageServers` 3 seeds,
+`DDBalanceAndRemove`, `CycleWithKills`, `PerpetualWiggleStats` 2 seeds each: no `SevError`, no read failure, no Missed, Late or Spurious).
+**A first version flagged Missed after two readings** and reported 4, 12 and 4 events in the first three seeds: one shard covering
+the small simulated keyspace sat on an excluded server with nothing queued for about 20 s and was then repaired, which is the DD's own
+reaction delay. Missed now needs the need to be older than the same bound as Late (`DD_SHADOW_PLANNER_LATE_SECONDS`), so both mean
+"the DD should have had it by now". The simulated workloads are small (often one shard), so the absence of findings is weak evidence;
+the seeded-defect criterion below is covered only by a unit test, not yet by a cluster.
 
 **Output.** One trace event per reading with counts by condition, and one event per disagreement (below), with the range, the
 condition, the priority the DD used, and the ages involved. No relocation is issued `(proposed)`.
