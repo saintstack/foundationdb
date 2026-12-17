@@ -1,0 +1,293 @@
+/*
+ * DDShadowPlanner.cpp
+ *
+ * This source file is part of the FoundationDB open source project
+ *
+ * Copyright 2013-2026 Apple Inc. and the FoundationDB project authors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+
+#include "DDShadowPlanner.h"
+#include "fdbserver/core/Knobs.h"
+#include "flow/UnitTest.h"
+
+namespace ddshadow {
+
+const char* toString(Kind k) {
+	switch (k) {
+	case Kind::Missed:
+		return "Missed";
+	case Kind::Late:
+		return "Late";
+	case Kind::Spurious:
+		return "Spurious";
+	}
+	return "Unknown";
+}
+
+bool isRepairEntry(const QueuedRelocation& e) {
+	if (e.priority == SERVER_KNOBS->PRIORITY_TEAM_FAILED) {
+		return true;
+	}
+	return e.healthPriority >= 0 && e.healthPriority != SERVER_KNOBS->PRIORITY_TEAM_HEALTHY &&
+	       e.healthPriority != SERVER_KNOBS->PRIORITY_TEAM_REDUNDANT &&
+	       e.healthPriority != SERVER_KNOBS->PRIORITY_PERPETUAL_STORAGE_WIGGLE;
+}
+
+namespace {
+
+bool intersects(KeyRangeRef a, KeyRangeRef b) {
+	return a.begin < b.end && b.begin < a.end;
+}
+
+// `ranges` are disjoint and in key order, so their ends are in key order too.
+bool anyIntersect(const std::vector<std::pair<Key, Key>>& ranges, KeyRangeRef r) {
+	auto it = std::lower_bound(
+	    ranges.begin(), ranges.end(), r.begin, [](const std::pair<Key, Key>& x, const KeyRef& begin) { return x.second <= begin; });
+	return it != ranges.end() && it->first < r.end;
+}
+
+} // namespace
+
+void ShadowPlanner::reset() {
+	seen.clear();
+	previousQueue.clear();
+	previousExplained.clear();
+	readingsDone = 0;
+}
+
+Report ShadowPlanner::update(const ddstate::Snapshot& snapshot,
+                             const std::vector<QueuedRelocation>& queue,
+                             double now,
+                             int expectedTeamSize,
+                             double lateSeconds) {
+	Report rep;
+	rep.shards = snapshot.shards.size();
+	rep.queueEntries = queue.size();
+
+	std::map<UID, const ddstate::ServerView*> servers;
+	for (const ddstate::ServerView& s : snapshot.servers) {
+		servers[s.id] = &s;
+	}
+	auto reasonFor = [&](const ddstate::ShardView& shard) -> std::string {
+		if (shard.src.empty()) {
+			return "NoSource";
+		}
+		if (expectedTeamSize > 0 && static_cast<int>(shard.src.size()) < expectedTeamSize) {
+			return "UnderReplicated";
+		}
+		for (const UID& id : shard.src) {
+			auto it = servers.find(id);
+			if (it == servers.end()) {
+				return "UnknownSource";
+			}
+			if (it->second->excluded || it->second->failed) {
+				return "OnExcludedServer";
+			}
+		}
+		return "";
+	};
+
+	std::map<Key, Seen> nowSeen;
+	std::vector<std::pair<Key, Key>> explained;
+	std::vector<const ddstate::ShardView*> needing;
+	for (const ddstate::ShardView& shard : snapshot.shards) {
+		if (!shard.dest.empty()) {
+			rep.moving++;
+			explained.emplace_back(Key(shard.range.begin), Key(shard.range.end));
+			continue;
+		}
+		std::string reason = reasonFor(shard);
+		if (reason.empty()) {
+			continue;
+		}
+		rep.needRepair++;
+		explained.emplace_back(Key(shard.range.begin), Key(shard.range.end));
+		Seen s;
+		s.end = Key(shard.range.end);
+		s.reason = reason;
+		s.firstSeen = now;
+		s.readings = 1;
+		auto prev = seen.find(Key(shard.range.begin));
+		if (prev != seen.end() && prev->second.end == shard.range.end) {
+			s.firstSeen = prev->second.firstSeen;
+			s.readings = prev->second.readings + 1;
+		}
+		nowSeen[Key(shard.range.begin)] = s;
+		needing.push_back(&shard);
+	}
+
+	for (const QueuedRelocation& e : queue) {
+		rep.repairEntries += isRepairEntry(e);
+	}
+
+	for (const ddstate::ShardView* shard : needing) {
+		const Seen& s = nowSeen[Key(shard->range.begin)];
+		bool covered = false;
+		double earliest = std::numeric_limits<double>::max();
+		const std::vector<QueuedRelocation>* held[] = { &queue, &previousQueue };
+		for (const std::vector<QueuedRelocation>* q : held) {
+			for (const QueuedRelocation& e : *q) {
+				if (isRepairEntry(e) && intersects(e.keys, shard->range)) {
+					covered = true;
+					earliest = std::min(earliest, e.startTime);
+				}
+			}
+		}
+		if (covered) {
+			rep.attended++;
+			if (earliest - s.firstSeen > lateSeconds) {
+				rep.late++;
+				rep.disagreements.push_back({ Kind::Late, shard->range, s.reason, earliest - s.firstSeen, -1, -1 });
+			}
+		} else if (s.readings >= 2 && now - s.firstSeen > lateSeconds) {
+			rep.missed++;
+			rep.disagreements.push_back({ Kind::Missed, shard->range, s.reason, now - s.firstSeen, -1, -1 });
+		}
+	}
+
+	if (readingsDone >= 1) {
+		for (const QueuedRelocation& e : queue) {
+			if (isRepairEntry(e) && !anyIntersect(explained, e.keys) && !anyIntersect(previousExplained, e.keys)) {
+				rep.spurious++;
+				rep.disagreements.push_back({ Kind::Spurious, e.keys, "Healthy", now - e.startTime, e.priority, e.healthPriority });
+			}
+		}
+	}
+
+	seen = std::move(nowSeen);
+	previousQueue = queue;
+	previousExplained = std::move(explained);
+	readingsDone++;
+	return rep;
+}
+
+namespace {
+
+KeyRangeRef rangeOf(const char* begin, const char* end) {
+	return KeyRangeRef(StringRef(reinterpret_cast<const uint8_t*>(begin), strlen(begin)),
+	                   StringRef(reinterpret_cast<const uint8_t*>(end), strlen(end)));
+}
+
+ddstate::ServerView server(int n, bool excluded = false) {
+	ddstate::ServerView s;
+	s.id = UID(n, 1);
+	s.excluded = excluded;
+	return s;
+}
+
+ddstate::ShardView shard(const char* begin, const char* end, std::vector<int> src, std::vector<int> dest = {}) {
+	ddstate::ShardView v;
+	v.range = rangeOf(begin, end);
+	for (int n : src) {
+		v.src.push_back(UID(n, 1));
+	}
+	for (int n : dest) {
+		v.dest.push_back(UID(n, 1));
+	}
+	return v;
+}
+
+QueuedRelocation entry(const char* begin, const char* end, int healthPriority, double startTime) {
+	QueuedRelocation e;
+	e.keys = rangeOf(begin, end);
+	e.priority = healthPriority;
+	e.healthPriority = healthPriority;
+	e.startTime = startTime;
+	return e;
+}
+
+// Three servers (3 excluded); a: healthy, b: a source on the excluded server, c: only one source (two expected), d: healthy.
+ddstate::Snapshot sampleSnapshot() {
+	ddstate::Snapshot snap;
+	snap.servers = { server(1), server(2), server(3, true) };
+	snap.shards = { shard("a", "b", { 1, 2 }), shard("b", "c", { 1, 3 }), shard("c", "d", { 1 }), shard("d", "e", { 1, 2 }) };
+	return snap;
+}
+
+} // namespace
+
+TEST_CASE("/fdbserver/DDShadowPlanner/missed") {
+	ShadowPlanner planner;
+	ddstate::Snapshot snap = sampleSnapshot();
+	Report first = planner.update(snap, {}, 100, 2, 120);
+	ASSERT_EQ(first.shards, 4);
+	ASSERT_EQ(first.needRepair, 2);
+	ASSERT_EQ(first.missed, 0); // one reading is not enough
+	Report soon = planner.update(snap, {}, 120, 2, 120);
+	ASSERT_EQ(soon.missed, 0); // the DD is given 120 s to react
+	Report later = planner.update(snap, {}, 230, 2, 120);
+	ASSERT_EQ(later.missed, 2);
+	ASSERT_EQ(later.attended, 0);
+	ASSERT_EQ(static_cast<int>(later.disagreements.size()), 2);
+	ASSERT(later.disagreements[0].reason == "OnExcludedServer");
+	ASSERT(later.disagreements[1].reason == "UnderReplicated");
+	ASSERT(later.disagreements[0].ageSeconds == 130);
+	return Void();
+}
+
+TEST_CASE("/fdbserver/DDShadowPlanner/attendedAndLate") {
+	ShadowPlanner planner;
+	ddstate::Snapshot snap = sampleSnapshot();
+	const int unhealthy = SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY;
+	planner.update(snap, {}, 100, 2, 120);
+	// b: queued 10 s after the need was first seen; c: queued 500 s after.
+	Report r = planner.update(snap, { entry("b", "c", unhealthy, 110), entry("c", "d", unhealthy, 600) }, 620, 2, 120);
+	ASSERT_EQ(r.attended, 2);
+	ASSERT_EQ(r.missed, 0);
+	ASSERT_EQ(r.late, 1);
+	ASSERT_EQ(static_cast<int>(r.disagreements.size()), 1);
+	ASSERT(r.disagreements[0].kind == Kind::Late);
+	ASSERT(r.disagreements[0].range == KeyRangeRef("c"_sr, "d"_sr));
+	ASSERT(r.disagreements[0].ageSeconds == 500);
+	return Void();
+}
+
+TEST_CASE("/fdbserver/DDShadowPlanner/spurious") {
+	ShadowPlanner planner;
+	ddstate::Snapshot snap = sampleSnapshot();
+	snap.shards.push_back(shard("e", "f", { 1, 2 }, { 3 })); // moving
+	const int unhealthy = SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY;
+	std::vector<QueuedRelocation> queue = { entry("a", "b", unhealthy, 90), // healthy shard
+		                                    entry("e", "f", unhealthy, 90), // shard with a destination: explained
+		                                    entry("d", "e", SERVER_KNOBS->PRIORITY_TEAM_REDUNDANT, 90) }; // not a repair
+	Report first = planner.update(snap, queue, 100, 2, 120);
+	ASSERT_EQ(first.spurious, 0); // needs a previous reading
+	Report second = planner.update(snap, queue, 120, 2, 120);
+	ASSERT_EQ(second.spurious, 1);
+	ASSERT_EQ(second.missed, 0); // b and c have been uncovered for only 20 s
+	ASSERT_EQ(second.repairEntries, 2);
+	ASSERT(second.disagreements.back().kind == Kind::Spurious);
+	ASSERT(second.disagreements.back().range == KeyRangeRef("a"_sr, "b"_sr));
+	return Void();
+}
+
+TEST_CASE("/fdbserver/DDShadowPlanner/boundariesChange") {
+	ShadowPlanner planner;
+	ddstate::Snapshot snap = sampleSnapshot();
+	planner.update(snap, {}, 100, 2, 120);
+	// The shard [b,c) is split in two between readings: the need is new, so it is not Missed yet.
+	snap.shards[1] = shard("b", "bm", { 1, 3 });
+	snap.shards.insert(snap.shards.begin() + 2, shard("bm", "c", { 1, 3 }));
+	Report r = planner.update(snap, {}, 300, 2, 120);
+	ASSERT_EQ(r.needRepair, 3);
+	ASSERT_EQ(r.missed, 1); // only [c,d), whose range did not change
+	return Void();
+}
+
+} // namespace ddshadow

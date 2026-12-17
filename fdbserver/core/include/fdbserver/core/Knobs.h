@@ -401,6 +401,10 @@ public:
 	bool DD_EXCLUSION_PROGRESS_TRACE; // trace the exclusion potential and blocked reason of excluded or failed servers, read from the keys
 	double DD_EXCLUSION_PROGRESS_INTERVAL; // seconds between readings, only while an exclusion exists
 	int DD_EXCLUSION_PROGRESS_STALL_READINGS; // successive readings with the same positive potential that raise a warning
+	bool DD_SHADOW_PLANNER; // compare what the placement keys say needs repair with the relocation queue, and trace the differences; issues nothing
+	double DD_SHADOW_PLANNER_INTERVAL; // seconds between readings; each reading scans every persisted shard
+	double DD_SHADOW_PLANNER_LATE_SECONDS; // the DD's grace: a repair is late if queued, and missed if not queued, this long after the planner first saw the need
+	int DD_SHADOW_PLANNER_MAX_EVENTS; // most disagreements traced per reading
 	int DD_STORAGE_WIGGLE_PAUSE_THRESHOLD; // How many unhealthy relocations are ongoing will pause storage wiggle
 	int DD_STORAGE_WIGGLE_STUCK_THRESHOLD; // How many times bestTeamStuck accumulate will pause storage wiggle
 	int64_t

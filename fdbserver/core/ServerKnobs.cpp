@@ -513,6 +513,10 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( DD_EXCLUSION_PROGRESS_TRACE,                         false ); if( randomize && buggify() ) DD_EXCLUSION_PROGRESS_TRACE = true;
 	init( DD_EXCLUSION_PROGRESS_INTERVAL,                       60.0 ); if( randomize && buggify() ) DD_EXCLUSION_PROGRESS_INTERVAL = 5.0;
 	init( DD_EXCLUSION_PROGRESS_STALL_READINGS,                    5 );
+	init( DD_SHADOW_PLANNER,                                   false ); if( randomize && buggify() ) DD_SHADOW_PLANNER = true;
+	init( DD_SHADOW_PLANNER_INTERVAL,                           60.0 ); if( randomize && buggify() ) DD_SHADOW_PLANNER_INTERVAL = 5.0;
+	init( DD_SHADOW_PLANNER_LATE_SECONDS,                      120.0 );
+	init( DD_SHADOW_PLANNER_MAX_EVENTS,                           20 );
 	init( DD_STORAGE_WIGGLE_PAUSE_THRESHOLD,                      10 ); if( randomize && buggify() ) DD_STORAGE_WIGGLE_PAUSE_THRESHOLD = 1000;
 	init( DD_STORAGE_WIGGLE_STUCK_THRESHOLD,                      20 );
 	init( DD_STORAGE_WIGGLE_MIN_SS_AGE_SEC,   isSimulated ? 2 : 35 * 60 * 60 * 24 ); if(randomize && buggify()) DD_STORAGE_WIGGLE_MIN_SS_AGE_SEC = isSimulated ? 0: 120;
