@@ -54,7 +54,11 @@ the seeded-defect criterion below was then met on a real cluster: seven processe
 process, and the DD's repair reaction delay set to 100,000 s so it never reacts. The planner traced Missed for all 2,764 shards on the
 excluded server from 125 s after the exclusion (age 120.17 s, reason `OnExcludedServer`) and nothing before; the exclusion trace's no-move
 signal raised its warning at 105 s, with the potential flat; the control with default knobs queued repairs at once, every need was
-attended, and there were no findings `(measured, 2026-12-18)`. One machine and one kind of defect; Spurious was not exercised on a cluster.
+attended, and there were no findings `(measured, 2026-12-18)`. One machine and one kind of defect. Spurious on a real cluster: eight processes, double replication, one storage process killed and
+not excluded; the keys showed no need at any reading, and from 82 s after the kill (the DD's 60 s failure reaction) the planner traced 3,436
+Spurious findings, falling to 901 at 342 s as the queued repairs gained destinations, with no Missed or Late `(measured, 2026-12-18)`.
+Consequence for the design: a repair the DD makes because its failure monitor saw a server die is invisible in the keys, so a planner or
+reconciler that reads only the keys sees it as spurious; failure observations would have to be written as keys or fed in (open for slice 2).
 
 **Output.** One trace event per reading with counts by condition, and one event per disagreement (below), with the range, the
 condition, the priority the DD used, and the ages involved. No relocation is issued `(proposed)`.
