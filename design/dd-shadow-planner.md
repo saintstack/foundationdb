@@ -50,7 +50,11 @@ Missed, Late or Spurious) and simulation seeds with the knob forced on at 5 s (`
 the small simulated keyspace sat on an excluded server with nothing queued for about 20 s and was then repaired, which is the DD's own
 reaction delay. Missed now needs the need to be older than the same bound as Late (`DD_SHADOW_PLANNER_LATE_SECONDS`), so both mean
 "the DD should have had it by now". The simulated workloads are small (often one shard), so the absence of findings is weak evidence;
-the seeded-defect criterion below is covered only by a unit test, not yet by a cluster.
+the seeded-defect criterion below was then met on a real cluster: seven processes on one machine, 5M rows, an exclusion of one storage
+process, and the DD's repair reaction delay set to 100,000 s so it never reacts. The planner traced Missed for all 2,764 shards on the
+excluded server from 125 s after the exclusion (age 120.17 s, reason `OnExcludedServer`) and nothing before; the exclusion trace's no-move
+signal raised its warning at 105 s, with the potential flat; the control with default knobs queued repairs at once, every need was
+attended, and there were no findings `(measured, 2026-12-18)`. One machine and one kind of defect; Spurious was not exercised on a cluster.
 
 **Output.** One trace event per reading with counts by condition, and one event per disagreement (below), with the range, the
 condition, the priority the DD used, and the ages involved. No relocation is issued `(proposed)`.
