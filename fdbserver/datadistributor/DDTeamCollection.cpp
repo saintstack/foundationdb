@@ -6500,6 +6500,17 @@ Future<Void> DDTeamCollection::printSnapshotTeamsInfo() {
 	return DDTeamCollection::printSnapshotTeamsInfo(Reference<DDTeamCollection>::addRef(this));
 }
 
+std::vector<UID> DDTeamCollection::getFailedServers() const {
+	std::vector<UID> failed;
+	for (auto const& [id, info] : server_info) {
+		ServerStatus const& status = server_status.get(id);
+		if (status.initialized && status.isFailed) {
+			failed.push_back(id);
+		}
+	}
+	return failed;
+}
+
 void DDTeamCollection::setPeers(std::vector<IDDTeamCollection*> const& peers) {
 	teamCollections.clear();
 	for (IDDTeamCollection* peer : peers) {

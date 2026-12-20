@@ -330,7 +330,11 @@ Future<Void> traceExclusionProgress(Database cx, int expectedTeamSize, UID ddId)
 // Periodically compares what the placement keys say needs repair with what the relocation queue holds, and traces the differences.
 // Observation only: it issues no relocation; a failed read is traced and tried again, never fatal. Each reading scans every
 // persisted shard.
-Future<Void> shadowPlanner(Database cx, Reference<IDDRelocationQueue> queue, int expectedTeamSize, UID ddId) {
+Future<Void> shadowPlanner(Database cx,
+                           Reference<IDDRelocationQueue> queue,
+                           std::vector<Reference<IDDTeamCollection>> teamCollections,
+                           int expectedTeamSize,
+                           UID ddId) {
 	ddshadow::ShadowPlanner planner;
 	while (true) {
 		co_await delay(SERVER_KNOBS->DD_SHADOW_PLANNER_INTERVAL);
@@ -339,8 +343,18 @@ Future<Void> shadowPlanner(Database cx, Reference<IDDRelocationQueue> queue, int
 			const double scanStart = now();
 			ddstate::Snapshot snapshot = co_await ddstate::readSnapshot(cx);
 			const double scanSeconds = now() - scanStart;
-			ddshadow::Report r = planner.update(
-			    snapshot, queue->getRelocations(0), now(), expectedTeamSize, SERVER_KNOBS->DD_SHADOW_PLANNER_LATE_SECONDS);
+			std::set<UID> failed;
+			for (auto const& collection : teamCollections) {
+				for (const UID& id : collection->getFailedServers()) {
+					failed.insert(id);
+				}
+			}
+			ddshadow::Report r = planner.update(snapshot,
+			                                    queue->getRelocations(0),
+			                                    now(),
+			                                    expectedTeamSize,
+			                                    SERVER_KNOBS->DD_SHADOW_PLANNER_LATE_SECONDS,
+			                                    failed);
 			TraceEvent(r.missed > 0 ? SevWarn : SevInfo, "DDShadowPlanner", ddId)
 			    .detail("Shards", r.shards)
 			    .detail("NeedRepair", r.needRepair)
@@ -3474,10 +3488,6 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 			                       .relocationConsumer = self->relocationConsumer.getFuture(),
 			                       .getShardMetrics = getShardMetrics,
 			                       .getTopKMetrics = getTopKShardMetrics });
-			if (SERVER_KNOBS->DD_SHADOW_PLANNER) {
-				actors.push_back(
-				    shadowPlanner(self->txnProcessor->context(), self->context->ddQueue, replicaSize, self->ddId));
-			}
 			actors.push_back(reportErrorsExcept(self->context->ddQueue->run(processingUnhealthy,
 			                                                 processingWiggle,
 			                                                 getUnhealthyRelocationCount.getFuture(),
@@ -3556,6 +3566,14 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 			                                    &normalDDQueueErrors()));
 
 			actors.push_back(self->context->primaryTeamCollection->printSnapshotTeamsInfo());
+			if (SERVER_KNOBS->DD_SHADOW_PLANNER) {
+				std::vector<Reference<IDDTeamCollection>> observed = { self->context->primaryTeamCollection };
+				if (self->context->remoteTeamCollection.isValid()) {
+					observed.push_back(self->context->remoteTeamCollection);
+				}
+				actors.push_back(
+				    shadowPlanner(self->txnProcessor->context(), self->context->ddQueue, observed, replicaSize, self->ddId));
+			}
 			actors.push_back(yieldPromiseStream(self->relocationProducer.getFuture(), self->relocationConsumer));
 			if (SERVER_KNOBS->SHARD_ENCODE_LOCATION_METADATA && SERVER_KNOBS->ENABLE_DD_PHYSICAL_SHARD) {
 				actors.push_back(monitorPhysicalShardStatus(self->physicalShardCollection));

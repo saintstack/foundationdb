@@ -23,6 +23,7 @@
 #pragma once
 
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -48,7 +49,7 @@ const char* toString(Kind k);
 struct Disagreement {
 	Kind kind;
 	KeyRange range;
-	std::string reason; // NoSource, UnderReplicated, UnknownSource, OnExcludedServer; Healthy for Spurious
+	std::string reason; // NoSource, UnderReplicated, UnknownSource, OnExcludedServer, OnFailedServer; Healthy for Spurious
 	double ageSeconds = 0; // Missed: since the planner first saw the need; Late: queue time minus that; Spurious: the entry's age
 	int priority = -1;
 	int healthPriority = -1;
@@ -72,11 +73,14 @@ bool isRepairEntry(const QueuedRelocation& e);
 
 class ShadowPlanner {
 public:
+	// `failed` are servers the DD itself considers failed (its failure monitor), which the keys do not show. A source on one needs
+	// repair, reason OnFailedServer.
 	Report update(const ddstate::Snapshot& snapshot,
 	              const std::vector<QueuedRelocation>& queue,
 	              double now,
 	              int expectedTeamSize,
-	              double lateSeconds);
+	              double lateSeconds,
+	              const std::set<UID>& failed = {});
 	void reset();
 
 private:

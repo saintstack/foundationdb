@@ -75,7 +75,8 @@ Report ShadowPlanner::update(const ddstate::Snapshot& snapshot,
                              const std::vector<QueuedRelocation>& queue,
                              double now,
                              int expectedTeamSize,
-                             double lateSeconds) {
+                             double lateSeconds,
+                             const std::set<UID>& failed) {
 	Report rep;
 	rep.shards = snapshot.shards.size();
 	rep.queueEntries = queue.size();
@@ -98,6 +99,9 @@ Report ShadowPlanner::update(const ddstate::Snapshot& snapshot,
 			}
 			if (it->second->excluded || it->second->failed) {
 				return "OnExcludedServer";
+			}
+			if (failed.contains(id)) {
+				return "OnFailedServer";
 			}
 		}
 		return "";
@@ -274,6 +278,31 @@ TEST_CASE("/fdbserver/DDShadowPlanner/spurious") {
 	ASSERT_EQ(second.repairEntries, 2);
 	ASSERT(second.disagreements.back().kind == Kind::Spurious);
 	ASSERT(second.disagreements.back().range == KeyRangeRef("a"_sr, "b"_sr));
+	return Void();
+}
+
+TEST_CASE("/fdbserver/DDShadowPlanner/failedByTheDD") {
+	ShadowPlanner planner;
+	ddstate::Snapshot snap = sampleSnapshot();
+	snap.servers[2].excluded = false; // the keys show no problem at all
+	snap.shards[1] = shard("b", "c", { 1, 2 });
+	const std::set<UID> failed = { UID(2, 1) }; // but the DD's failure monitor lost server 2
+	const int unhealthy = SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY;
+	// Without the DD's view the queued repairs are spurious.
+	std::vector<QueuedRelocation> queue = { entry("a", "b", unhealthy, 90) };
+	planner.update(snap, queue, 100, 2, 120);
+	Report blind = planner.update(snap, queue, 120, 2, 120);
+	ASSERT_EQ(blind.needRepair, 1); // [c,d) is under-replicated
+	ASSERT_EQ(blind.spurious, 1);
+	// With it, every shard that has server 2 as a source needs repair and the queued entry attends it.
+	ShadowPlanner informed;
+	informed.update(snap, queue, 100, 2, 120, failed);
+	Report r = informed.update(snap, queue, 120, 2, 120, failed);
+	ASSERT_EQ(r.needRepair, 4); // [a,b), [b,c), [c,d) under-replicated, [d,e)
+	ASSERT_EQ(r.attended, 1);
+	ASSERT_EQ(r.spurious, 0);
+	Report later = informed.update(snap, queue, 300, 2, 120, failed);
+	ASSERT_EQ(later.missed, 3); // the others have no repair queued after 200 s
 	return Void();
 }
 
