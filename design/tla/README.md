@@ -35,6 +35,7 @@ TLC binds a local port, which some sandboxes forbid. The module for `X.cfg` or `
 | `RegionChange` (instantiated by `RG`) | `usable_regions` between 1 and 2 and a failover: populate the second region, replace failed replicas, and the 2 to 1 shrink as one move to a primary team that drops every other source at the cutover; two regions of two servers, 2 ranges, 1 replica per region, 1 failure, 3 operator steps | `NoLiveDataDestroyed`, `NoFreshDataDestroyed` (an operator or DD step never takes a range from a live copy that missed no writes to none), `OwnersHaveData`; liveness `Shrunk` |
 | `DDMode` (instantiated by `DM`) | The off switch, a `configure` and a snapshot against one range with a move in flight: the lock owner is written persistently and read by every placement transaction, the snapshot flag lives in memory and is read when a transaction begins; 3 servers, 1 failure, 3 operator steps | `NoOffWrites`, `NoSnapWrites`, `OwnersHaveData`, `NoLiveDataDestroyed`; liveness `MoveSettles` |
 | `Partition` (instantiated by `PT`) | Key-range partitions driven by leased workers, and the per-server move budget they share: a lease that can expire under a live worker, a ledger charged in the same transaction as the move record, a dead worker's move finished or cancelled by the next holder. One move per partition, one replica, no split of partitions, no priorities | `ServerWithinCap`, `LedgerMatchesMoves`, `NoStaleWrites`; liveness `EventuallyDrained` |
+| `PartitionBudget` (instantiated by `PB`) | Partitions on different workers sharing a server's move budget with no common launch order: ordinary partitions that move for ever (rebalance) and a repair partition that needs one move; protection by a reserved repair share (`Reserve`) or by repair preempting an ordinary move (`Preempt`); `WinsRaces` assumes strong fairness on the repair launch | `ServerWithinCap`, `OrdinaryWithinShare`; liveness `RepairCompletes` |
 
 ## Verdicts
 
@@ -102,6 +103,11 @@ expected to fail: it keeps a failure mode in view or acts as a negative control.
 | `PT.cfg` | 3 servers, 2 partitions, 2 workers, budget 1 per server, 1 crash, 1 live lease expiry, 3 proposals; fenced writes, shared ledger | PASS (45,979 distinct states, 117,195 generated; TLC 2.19, one worker; `(measured)`) |
 | `PT_nofence.cfg` | a write commits if the worker ever held the partition | VIOLATED (`NoStaleWrites`): negative control; a worker whose lease expired proposes a move |
 | `PT_localledger.cfg` | each worker counts only the moves it drives | VIOLATED (`ServerWithinCap`): negative control; two workers each fill the same two servers past the budget |
+| `PB.cfg` | 3 servers, 1 repair and 2 ordinary partitions, budget 2 per server, 1 slot reserved for repair, weak fairness | PASS (225 distinct states) |
+| `PB_preempt.cfg` | no reserve; a repair that does not fit cancels an ordinary move on the full server and starts in the same transaction | PASS (349 distinct states) |
+| `PB_none.cfg` | no reserve, no preemption, weak fairness | VIOLATED (`RepairCompletes`): demonstrates; ordinary moves cycle and the server holding the repair's source is full whenever it would launch, so the repair never starts |
+| `PB_none_winsraces.cfg` | as `PB_none`, with strong fairness on the repair launch | PASS: without protection repair completes only if the repair worker eventually wins a race it keeps entering |
+| `PB_reserve_witness.cfg` | with the reserve, `NoOrdinaryMoves` as an invariant | VIOLATED: witness that ordinary moves still run under the reserve |
 | `SMG.cfg` | all safeguards on | PASS |
 | `SMG_norequeue.cfg` | after a crash nothing re-queues a run with a persisted destination | VIOLATED (`DestCovered`): a half-started move leaves its destination behind, covered by no move |
 | `SMG_nocheckfetched.cfg` | a chunk finishes without waiting for the destination to hold the data | VIOLATED (`SrcHasData`): negative control |
