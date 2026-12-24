@@ -36,6 +36,7 @@ TLC binds a local port, which some sandboxes forbid. The module for `X.cfg` or `
 | `DDMode` (instantiated by `DM`) | The off switch, a `configure` and a snapshot against one range with a move in flight: the lock owner is written persistently and read by every placement transaction, the snapshot flag lives in memory and is read when a transaction begins; 3 servers, 1 failure, 3 operator steps | `NoOffWrites`, `NoSnapWrites`, `OwnersHaveData`, `NoLiveDataDestroyed`; liveness `MoveSettles` |
 | `Partition` (instantiated by `PT`) | Key-range partitions driven by leased workers, and the per-server move budget they share: a lease that can expire under a live worker, a ledger charged in the same transaction as the move record, a dead worker's move finished or cancelled by the next holder. One move per partition, one replica, no split of partitions, no priorities | `ServerWithinCap`, `LedgerMatchesMoves`, `NoStaleWrites`; liveness `EventuallyDrained` |
 | `PartitionBudget` (instantiated by `PB`) | Partitions on different workers sharing a server's move budget with no common launch order: ordinary partitions that move for ever (rebalance) and a repair partition that needs one move; protection by a reserved repair share (`Reserve`) or by repair preempting an ordinary move (`Preempt`); `WinsRaces` assumes strong fairness on the repair launch | `ServerWithinCap`, `OrdinaryWithinShare`; liveness `RepairCompletes` |
+| `Placement` (instantiated by `PL`) | The Placement controller: the policy (K replicas on servers that are up, not excluded and in distinct zones), repair before rebalance with the fewest valid replicas first, repair that keeps valid owners, rebalance by one replica toward a server with at least `Gap` fewer ranges, and what rebalance counts for moves in flight (`LoadView`). Switches drop one rule at a time | `TypeOK`, `TeamsSpanZones`, `FloorRecorded`; action properties `RiskFirst`, `RepairKeepsValid`; liveness `EventuallyValid`, `EventuallyQuiet` |
 
 ## Verdicts
 
@@ -108,6 +109,14 @@ expected to fail: it keeps a failure mode in view or acts as a negative control.
 | `PB_none.cfg` | no reserve, no preemption, weak fairness | VIOLATED (`RepairCompletes`): demonstrates; ordinary moves cycle and the server holding the repair's source is full whenever it would launch, so the repair never starts |
 | `PB_none_winsraces.cfg` | as `PB_none`, with strong fairness on the repair launch | PASS: without protection repair completes only if the repair worker eventually wins a race it keeps entering |
 | `PB_reserve_witness.cfg` | with the reserve, `NoOrdinaryMoves` as an invariant | VIOLATED: witness that ordinary moves still run under the reserve |
+| `PL.cfg` | 5 servers in 3 zones, 3 ranges, K 2, 1 failure, 1 exclusion, 1 move at a time, all rules on | PASS (5,821 distinct states) |
+| `PL_budget2.cfg` | 2 moves at a time, rebalance counts each moving range at its target | PASS (14,406 distinct states) |
+| `PL_budget2_inbound.cfg` | 2 moves at a time, rebalance counts owners and targets (today's in-flight bytes to a team) | PASS |
+| `PL_budget2_committed.cfg` | 2 moves at a time, rebalance counts committed owners only | VIOLATED (liveness): demonstrates; two moves pick the same light server, overshoot and are undone for ever |
+| `PL_nolocality.cfg` | no zone rule in the policy | VIOLATED (`TeamsSpanZones`): negative control; a repair picks two servers in one zone |
+| `PL_norisk.cfg` | no risk order | VIOLATED (`RiskFirst`): negative control; a rebalance starts while two ranges wait for repair |
+| `PL_wholeteam.cfg` | a repair may replace the whole team | VIOLATED (`RepairKeepsValid`): negative control; a repair drops an owner that is still valid |
+| `PL_gap1.cfg` | rebalance between servers whose counts differ by one | VIOLATED (liveness): demonstrates; one replica moves back and forth for ever |
 | `SMG.cfg` | all safeguards on | PASS |
 | `SMG_norequeue.cfg` | after a crash nothing re-queues a run with a persisted destination | VIOLATED (`DestCovered`): a half-started move leaves its destination behind, covered by no move |
 | `SMG_nocheckfetched.cfg` | a chunk finishes without waiting for the destination to hold the data | VIOLATED (`SrcHasData`): negative control |
