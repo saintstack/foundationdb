@@ -328,11 +328,14 @@ Future<Void> traceExclusionProgress(Database cx, int expectedTeamSize, UID ddId)
 }
 
 // Periodically compares what the placement keys say needs repair with what the relocation queue holds, and traces the differences.
-// Observation only: it issues no relocation; a failed read is traced and tried again, never fatal. Each reading scans every
-// persisted shard.
+// With `repair`, it also queues a repair relocation for each Missed need, fewest live sources first, through the same queue as the
+// team trackers, so the queue's own checks and team choice apply. A failed read is traced and tried again, never fatal. Each reading
+// scans every persisted shard.
 Future<Void> shadowPlanner(Database cx,
                            Reference<IDDRelocationQueue> queue,
                            std::vector<Reference<IDDTeamCollection>> teamCollections,
+                           PromiseStream<RelocateShard> output,
+                           bool repair,
                            int expectedTeamSize,
                            UID ddId) {
 	ddshadow::ShadowPlanner planner;
@@ -378,6 +381,34 @@ Future<Void> shadowPlanner(Database cx,
 				    .detail("AgeSeconds", d.ageSeconds)
 				    .detail("Priority", d.priority)
 				    .detail("HealthPriority", d.healthPriority);
+			}
+			if (repair) {
+				std::vector<ddshadow::Disagreement> repairs =
+				    ddshadow::repairsToIssue(r, SERVER_KNOBS->DD_SHADOW_PLANNER_REPAIR_MAX);
+				for (int i = 0; i < repairs.size(); i++) {
+					const ddshadow::Disagreement& d = repairs[i];
+					RelocateShard rs(d.range,
+					                 ddshadow::repairPriority(d.liveSources, expectedTeamSize),
+					                 RelocateReason::OTHER,
+					                 deterministicRandom()->randomUniqueID());
+					output.send(rs);
+					if (i < SERVER_KNOBS->DD_SHADOW_PLANNER_MAX_EVENTS) {
+						TraceEvent(SevWarn, "DDShadowPlannerRepairQueued", ddId)
+						    .detail("TraceId", rs.traceId)
+						    .detail("KeyBegin", d.range.begin)
+						    .detail("KeyEnd", d.range.end)
+						    .detail("Reason", d.reason)
+						    .detail("LiveSources", d.liveSources)
+						    .detail("Priority", rs.priority)
+						    .detail("AgeSeconds", d.ageSeconds);
+					}
+				}
+				if (!repairs.empty()) {
+					TraceEvent(SevWarn, "DDShadowPlannerRepairs", ddId)
+					    .detail("Queued", repairs.size())
+					    .detail("Missed", r.missed)
+					    .detail("FewestLiveSources", repairs.front().liveSources);
+				}
 			}
 			continue;
 		} catch (Error& e) {
@@ -3551,8 +3582,15 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 				if (self->context->remoteTeamCollection.isValid()) {
 					observed.push_back(self->context->remoteTeamCollection);
 				}
-				actors.push_back(
-				    shadowPlanner(self->txnProcessor->context(), self->context->ddQueue, observed, replicaSize, self->ddId));
+				// A persisted source list spans both regions, so the planner's live-source count cannot see one region short.
+				const bool repair = SERVER_KNOBS->DD_SHADOW_PLANNER_REPAIR && !self->context->remoteTeamCollection.isValid();
+				actors.push_back(shadowPlanner(self->txnProcessor->context(),
+				                               self->context->ddQueue,
+				                               observed,
+				                               self->relocationProducer,
+				                               repair,
+				                               replicaSize,
+				                               self->ddId));
 			}
 			actors.push_back(yieldPromiseStream(self->relocationProducer.getFuture(), self->relocationConsumer));
 			if (SERVER_KNOBS->SHARD_ENCODE_LOCATION_METADATA && SERVER_KNOBS->ENABLE_DD_PHYSICAL_SHARD) {

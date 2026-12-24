@@ -405,6 +405,8 @@ public:
 	double DD_SHADOW_PLANNER_INTERVAL; // seconds between readings; each reading scans every persisted shard
 	double DD_SHADOW_PLANNER_LATE_SECONDS; // the DD's grace: a repair is late if queued, and missed if not queued, this long after the planner first saw the need
 	int DD_SHADOW_PLANNER_MAX_EVENTS; // most disagreements traced per reading
+	bool DD_SHADOW_PLANNER_REPAIR; // with DD_SHADOW_PLANNER, queue a repair relocation for each Missed need, fewest live sources first
+	int DD_SHADOW_PLANNER_REPAIR_MAX; // most repair relocations queued per reading
 	int DD_STORAGE_WIGGLE_PAUSE_THRESHOLD; // How many unhealthy relocations are ongoing will pause storage wiggle
 	int DD_STORAGE_WIGGLE_STUCK_THRESHOLD; // How many times bestTeamStuck accumulate will pause storage wiggle
 	int64_t

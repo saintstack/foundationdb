@@ -31,8 +31,8 @@
 #include "DDRelocationQueue.h"
 #include "fdbserver/core/DDStateView.h"
 
-// Observation only. Compares what the placement keys say needs repair with the relocations the queue holds, over two successive
-// readings, and reports the differences. It issues nothing and keeps no authority.
+// Compares what the placement keys say needs repair with the relocations the queue holds, over two successive readings, and
+// reports the differences. The comparison issues nothing; the caller may repair what it reports as Missed.
 //
 // A shard needs repair when it has no destination and lists no source, fewer sources than a team, a source that is not in the server
 // list, or a source on an excluded or failed server. What the keys cannot show, a server that is down but not yet excluded, an
@@ -53,6 +53,7 @@ struct Disagreement {
 	double ageSeconds = 0; // Missed: since the planner first saw the need; Late: queue time minus that; Spurious: the entry's age
 	int priority = -1;
 	int healthPriority = -1;
+	int liveSources = -1; // Missed: sources in the server list and not failed; an excluded source still holds the data
 };
 
 struct Report {
@@ -70,6 +71,13 @@ struct Report {
 
 // True for a relocation that is a repair: a health priority other than healthy, redundant and wiggle, or the failed-team priority.
 bool isRepairEntry(const QueuedRelocation& e);
+
+// The Missed needs, fewest live sources first, at most `max`.
+std::vector<Disagreement> repairsToIssue(const Report& report, int max);
+
+// The priority the team tracker gives a team with this many live replicas: by replicas left when fewer than a team, else the
+// undesired-server priority (an excluded source).
+int repairPriority(int liveSources, int expectedTeamSize);
 
 class ShadowPlanner {
 public:

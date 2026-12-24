@@ -49,6 +49,38 @@ bool isRepairEntry(const QueuedRelocation& e) {
 	       e.healthPriority != SERVER_KNOBS->PRIORITY_PERPETUAL_STORAGE_WIGGLE;
 }
 
+std::vector<Disagreement> repairsToIssue(const Report& report, int max) {
+	std::vector<Disagreement> missed;
+	for (const Disagreement& d : report.disagreements) {
+		if (d.kind == Kind::Missed) {
+			missed.push_back(d);
+		}
+	}
+	std::stable_sort(missed.begin(), missed.end(), [](const Disagreement& a, const Disagreement& b) {
+		return a.liveSources < b.liveSources;
+	});
+	if (missed.size() > static_cast<size_t>(std::max(max, 0))) {
+		missed.resize(std::max(max, 0));
+	}
+	return missed;
+}
+
+int repairPriority(int liveSources, int expectedTeamSize) {
+	if (liveSources >= expectedTeamSize) {
+		return SERVER_KNOBS->PRIORITY_TEAM_CONTAINS_UNDESIRED_SERVER;
+	}
+	if (liveSources <= 0) {
+		return SERVER_KNOBS->PRIORITY_TEAM_0_LEFT;
+	}
+	if (liveSources == 1) {
+		return SERVER_KNOBS->PRIORITY_TEAM_1_LEFT;
+	}
+	if (liveSources == 2) {
+		return SERVER_KNOBS->PRIORITY_TEAM_2_LEFT;
+	}
+	return SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY;
+}
+
 namespace {
 
 bool intersects(KeyRangeRef a, KeyRangeRef b) {
@@ -106,6 +138,14 @@ Report ShadowPlanner::update(const ddstate::Snapshot& snapshot,
 		}
 		return "";
 	};
+	auto liveSources = [&](const ddstate::ShardView& shard) {
+		int live = 0;
+		for (const UID& id : shard.src) {
+			auto it = servers.find(id);
+			live += it != servers.end() && !it->second->failed && !failed.contains(id);
+		}
+		return live;
+	};
 
 	std::map<Key, Seen> nowSeen;
 	std::vector<std::pair<Key, Key>> explained;
@@ -161,7 +201,8 @@ Report ShadowPlanner::update(const ddstate::Snapshot& snapshot,
 			}
 		} else if (s.readings >= 2 && now - s.firstSeen > lateSeconds) {
 			rep.missed++;
-			rep.disagreements.push_back({ Kind::Missed, shard->range, s.reason, now - s.firstSeen, -1, -1 });
+			rep.disagreements.push_back(
+			    { Kind::Missed, shard->range, s.reason, now - s.firstSeen, -1, -1, liveSources(*shard) });
 		}
 	}
 
@@ -303,6 +344,31 @@ TEST_CASE("/fdbserver/DDShadowPlanner/failedByTheDD") {
 	ASSERT_EQ(r.spurious, 0);
 	Report later = informed.update(snap, queue, 300, 2, 120, failed);
 	ASSERT_EQ(later.missed, 3); // the others have no repair queued after 200 s
+	return Void();
+}
+
+TEST_CASE("/fdbserver/DDShadowPlanner/repairsInRiskOrder") {
+	ShadowPlanner planner;
+	ddstate::Snapshot snap = sampleSnapshot();
+	snap.shards.push_back(shard("e", "f", { 4 })); // its only source was marked failed by the operator
+	ddstate::ServerView marked = server(4);
+	marked.failed = true;
+	snap.servers.push_back(marked);
+	planner.update(snap, {}, 100, 2, 120);
+	Report r = planner.update(snap, {}, 230, 2, 120);
+	ASSERT_EQ(r.missed, 3);
+	std::vector<Disagreement> all = repairsToIssue(r, 10);
+	ASSERT_EQ(static_cast<int>(all.size()), 3);
+	ASSERT(all[0].range == KeyRangeRef("e"_sr, "f"_sr) && all[0].liveSources == 0);
+	ASSERT(all[1].range == KeyRangeRef("c"_sr, "d"_sr) && all[1].liveSources == 1);
+	ASSERT(all[2].range == KeyRangeRef("b"_sr, "c"_sr) && all[2].liveSources == 2); // an excluded source is live
+	ASSERT_EQ(static_cast<int>(repairsToIssue(r, 1).size()), 1);
+	ASSERT(repairsToIssue(r, 0).empty());
+	ASSERT_EQ(repairPriority(0, 2), SERVER_KNOBS->PRIORITY_TEAM_0_LEFT);
+	ASSERT_EQ(repairPriority(1, 2), SERVER_KNOBS->PRIORITY_TEAM_1_LEFT);
+	ASSERT_EQ(repairPriority(2, 3), SERVER_KNOBS->PRIORITY_TEAM_2_LEFT);
+	ASSERT_EQ(repairPriority(3, 4), SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY);
+	ASSERT_EQ(repairPriority(2, 2), SERVER_KNOBS->PRIORITY_TEAM_CONTAINS_UNDESIRED_SERVER);
 	return Void();
 }
 
