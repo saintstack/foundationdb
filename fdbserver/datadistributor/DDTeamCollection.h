@@ -191,9 +191,16 @@ public:
 	virtual bool exclusionSafetyCheck(std::vector<UID>& excludeServerIDs) = 0;
 	// state and last state change timestamp
 	virtual std::pair<StorageWiggler::State, double> getStorageWigglerState() const = 0;
-	// Servers this collection currently treats as failed: the failure monitor's verdict or the operator's failed exclusion, not
-	// servers that are only undesired or being wiggled. Empty while maintenance mode suppresses failures. Read-only.
-	virtual std::vector<UID> getFailedServers() const = 0;
+	// Servers whose data this collection moves off for reasons the placement keys do not show. Each server is in at most one list,
+	// the first that applies: failed (the failure monitor's verdict or the operator's failed exclusion; empty while maintenance
+	// mode suppresses failures), wrong configuration, then otherwise undesired. A server being wiggled is in none of them: the
+	// wiggle drains it at its own priority, which is not a repair. Read-only.
+	struct ServerConditions {
+		std::vector<UID> failed;
+		std::vector<UID> wrongConfiguration;
+		std::vector<UID> undesired;
+	};
+	virtual ServerConditions getServerConditions() const = 0;
 	// Keeps track of servers and teams and serves requests for getRandomTeam.
 	virtual Future<Void> run(Reference<InitialDataDistribution> initData,
 	                         TeamCollectionInterface tci,
@@ -767,7 +774,7 @@ public:
 
 	// state and last state change timestamp
 	std::pair<StorageWiggler::State, double> getStorageWigglerState() const override;
-	std::vector<UID> getFailedServers() const override;
+	ServerConditions getServerConditions() const override;
 
 	UID getDistributorId() const { return distributorId; }
 

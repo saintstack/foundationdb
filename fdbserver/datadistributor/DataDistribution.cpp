@@ -346,18 +346,19 @@ Future<Void> shadowPlanner(Database cx,
 			const double scanStart = now();
 			ddstate::Snapshot snapshot = co_await ddstate::readSnapshot(cx);
 			const double scanSeconds = now() - scanStart;
-			std::set<UID> failed;
+			ddshadow::ServerConditions conditions;
 			for (auto const& collection : teamCollections) {
-				for (const UID& id : collection->getFailedServers()) {
-					failed.insert(id);
-				}
+				IDDTeamCollection::ServerConditions c = collection->getServerConditions();
+				conditions.failed.insert(c.failed.begin(), c.failed.end());
+				conditions.wrongConfiguration.insert(c.wrongConfiguration.begin(), c.wrongConfiguration.end());
+				conditions.undesired.insert(c.undesired.begin(), c.undesired.end());
 			}
 			ddshadow::Report r = planner.update(snapshot,
 			                                    queue->getRelocations(0),
 			                                    now(),
 			                                    expectedTeamSize,
 			                                    SERVER_KNOBS->DD_SHADOW_PLANNER_LATE_SECONDS,
-			                                    failed);
+			                                    conditions);
 			TraceEvent(r.missed > 0 ? SevWarn : SevInfo, "DDShadowPlanner", ddId)
 			    .detail("Shards", r.shards)
 			    .detail("NeedRepair", r.needRepair)
@@ -388,7 +389,7 @@ Future<Void> shadowPlanner(Database cx,
 				for (int i = 0; i < repairs.size(); i++) {
 					const ddshadow::Disagreement& d = repairs[i];
 					RelocateShard rs(d.range,
-					                 ddshadow::repairPriority(d.liveSources, expectedTeamSize),
+					                 ddshadow::repairPriority(d, expectedTeamSize),
 					                 RelocateReason::OTHER,
 					                 deterministicRandom()->randomUniqueID());
 					output.send(rs);

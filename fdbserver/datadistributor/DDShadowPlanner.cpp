@@ -65,17 +65,18 @@ std::vector<Disagreement> repairsToIssue(const Report& report, int max) {
 	return missed;
 }
 
-int repairPriority(int liveSources, int expectedTeamSize) {
-	if (liveSources >= expectedTeamSize) {
-		return SERVER_KNOBS->PRIORITY_TEAM_CONTAINS_UNDESIRED_SERVER;
+int repairPriority(const Disagreement& need, int expectedTeamSize) {
+	if (need.liveSources >= expectedTeamSize) {
+		return need.reason == "OnWrongConfiguration" ? SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY
+		                                             : SERVER_KNOBS->PRIORITY_TEAM_CONTAINS_UNDESIRED_SERVER;
 	}
-	if (liveSources <= 0) {
+	if (need.liveSources <= 0) {
 		return SERVER_KNOBS->PRIORITY_TEAM_0_LEFT;
 	}
-	if (liveSources == 1) {
+	if (need.liveSources == 1) {
 		return SERVER_KNOBS->PRIORITY_TEAM_1_LEFT;
 	}
-	if (liveSources == 2) {
+	if (need.liveSources == 2) {
 		return SERVER_KNOBS->PRIORITY_TEAM_2_LEFT;
 	}
 	return SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY;
@@ -108,7 +109,7 @@ Report ShadowPlanner::update(const ddstate::Snapshot& snapshot,
                              double now,
                              int expectedTeamSize,
                              double lateSeconds,
-                             const std::set<UID>& failed) {
+                             const ServerConditions& conditions) {
 	Report rep;
 	rep.shards = snapshot.shards.size();
 	rep.queueEntries = queue.size();
@@ -132,8 +133,14 @@ Report ShadowPlanner::update(const ddstate::Snapshot& snapshot,
 			if (it->second->excluded || it->second->failed) {
 				return "OnExcludedServer";
 			}
-			if (failed.contains(id)) {
+			if (conditions.failed.contains(id)) {
 				return "OnFailedServer";
+			}
+			if (conditions.wrongConfiguration.contains(id)) {
+				return "OnWrongConfiguration";
+			}
+			if (conditions.undesired.contains(id)) {
+				return "OnUndesiredServer";
 			}
 		}
 		return "";
@@ -142,7 +149,7 @@ Report ShadowPlanner::update(const ddstate::Snapshot& snapshot,
 		int live = 0;
 		for (const UID& id : shard.src) {
 			auto it = servers.find(id);
-			live += it != servers.end() && !it->second->failed && !failed.contains(id);
+			live += it != servers.end() && !it->second->failed && !conditions.failed.contains(id);
 		}
 		return live;
 	};
@@ -207,8 +214,14 @@ Report ShadowPlanner::update(const ddstate::Snapshot& snapshot,
 	}
 
 	if (readingsDone >= 1) {
+		auto heldBefore = [&](KeyRangeRef keys) {
+			return std::any_of(previousQueue.begin(), previousQueue.end(), [&](const QueuedRelocation& p) {
+				return isRepairEntry(p) && intersects(p.keys, keys);
+			});
+		};
 		for (const QueuedRelocation& e : queue) {
-			if (isRepairEntry(e) && !anyIntersect(explained, e.keys) && !anyIntersect(previousExplained, e.keys)) {
+			if (isRepairEntry(e) && heldBefore(e.keys) && !anyIntersect(explained, e.keys) &&
+			    !anyIntersect(previousExplained, e.keys)) {
 				rep.spurious++;
 				rep.disagreements.push_back({ Kind::Spurious, e.keys, "Healthy", now - e.startTime, e.priority, e.healthPriority });
 			}
@@ -319,6 +332,11 @@ TEST_CASE("/fdbserver/DDShadowPlanner/spurious") {
 	ASSERT_EQ(second.repairEntries, 2);
 	ASSERT(second.disagreements.back().kind == Kind::Spurious);
 	ASSERT(second.disagreements.back().range == KeyRangeRef("a"_sr, "b"_sr));
+	// An entry seen in one reading only, as during a team-collection teardown, is not evidence.
+	ShadowPlanner fresh;
+	fresh.update(snap, {}, 100, 2, 120);
+	Report once = fresh.update(snap, { entry("a", "b", unhealthy, 119) }, 120, 2, 120);
+	ASSERT_EQ(once.spurious, 0);
 	return Void();
 }
 
@@ -327,7 +345,8 @@ TEST_CASE("/fdbserver/DDShadowPlanner/failedByTheDD") {
 	ddstate::Snapshot snap = sampleSnapshot();
 	snap.servers[2].excluded = false; // the keys show no problem at all
 	snap.shards[1] = shard("b", "c", { 1, 2 });
-	const std::set<UID> failed = { UID(2, 1) }; // but the DD's failure monitor lost server 2
+	ServerConditions failed;
+	failed.failed = { UID(2, 1) }; // but the DD's failure monitor lost server 2
 	const int unhealthy = SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY;
 	// Without the DD's view the queued repairs are spurious.
 	std::vector<QueuedRelocation> queue = { entry("a", "b", unhealthy, 90) };
@@ -364,11 +383,43 @@ TEST_CASE("/fdbserver/DDShadowPlanner/repairsInRiskOrder") {
 	ASSERT(all[2].range == KeyRangeRef("b"_sr, "c"_sr) && all[2].liveSources == 2); // an excluded source is live
 	ASSERT_EQ(static_cast<int>(repairsToIssue(r, 1).size()), 1);
 	ASSERT(repairsToIssue(r, 0).empty());
-	ASSERT_EQ(repairPriority(0, 2), SERVER_KNOBS->PRIORITY_TEAM_0_LEFT);
-	ASSERT_EQ(repairPriority(1, 2), SERVER_KNOBS->PRIORITY_TEAM_1_LEFT);
-	ASSERT_EQ(repairPriority(2, 3), SERVER_KNOBS->PRIORITY_TEAM_2_LEFT);
-	ASSERT_EQ(repairPriority(3, 4), SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY);
-	ASSERT_EQ(repairPriority(2, 2), SERVER_KNOBS->PRIORITY_TEAM_CONTAINS_UNDESIRED_SERVER);
+	auto need = [](int live, const char* reason) {
+		Disagreement d{ Kind::Missed, KeyRange(), reason };
+		d.liveSources = live;
+		return d;
+	};
+	ASSERT_EQ(repairPriority(need(0, "OnFailedServer"), 2), SERVER_KNOBS->PRIORITY_TEAM_0_LEFT);
+	ASSERT_EQ(repairPriority(need(1, "OnFailedServer"), 2), SERVER_KNOBS->PRIORITY_TEAM_1_LEFT);
+	ASSERT_EQ(repairPriority(need(2, "UnderReplicated"), 3), SERVER_KNOBS->PRIORITY_TEAM_2_LEFT);
+	ASSERT_EQ(repairPriority(need(3, "UnderReplicated"), 4), SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY);
+	ASSERT_EQ(repairPriority(need(2, "OnExcludedServer"), 2), SERVER_KNOBS->PRIORITY_TEAM_CONTAINS_UNDESIRED_SERVER);
+	ASSERT_EQ(repairPriority(need(2, "OnUndesiredServer"), 2), SERVER_KNOBS->PRIORITY_TEAM_CONTAINS_UNDESIRED_SERVER);
+	ASSERT_EQ(repairPriority(need(2, "OnWrongConfiguration"), 2), SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY);
+	return Void();
+}
+
+TEST_CASE("/fdbserver/DDShadowPlanner/undesiredByTheDD") {
+	ddstate::Snapshot snap = sampleSnapshot();
+	snap.servers[2].excluded = false; // nothing in the keys
+	snap.shards[2] = shard("c", "d", { 1, 2 });
+	const int undesired = SERVER_KNOBS->PRIORITY_TEAM_CONTAINS_UNDESIRED_SERVER;
+	std::vector<QueuedRelocation> queue = { entry("b", "c", undesired, 90) }; // the DD drains server 3
+	ServerConditions conditions;
+	conditions.undesired = { UID(3, 1) };
+	ShadowPlanner planner;
+	planner.update(snap, queue, 100, 2, 120, conditions);
+	Report r = planner.update(snap, queue, 120, 2, 120, conditions);
+	ASSERT_EQ(r.needRepair, 1);
+	ASSERT_EQ(r.attended, 1);
+	ASSERT_EQ(r.spurious, 0);
+	// A server being wiggled is in no list, so its drain is neither a need nor, being a wiggle entry, a repair.
+	ShadowPlanner wiggle;
+	std::vector<QueuedRelocation> wiggleQueue = { entry("b", "c", SERVER_KNOBS->PRIORITY_PERPETUAL_STORAGE_WIGGLE, 90) };
+	wiggle.update(snap, wiggleQueue, 100, 2, 120);
+	Report w = wiggle.update(snap, wiggleQueue, 300, 2, 120);
+	ASSERT_EQ(w.needRepair, 0);
+	ASSERT_EQ(w.spurious, 0);
+	ASSERT_EQ(w.missed, 0);
 	return Void();
 }
 

@@ -35,21 +35,30 @@
 // reports the differences. The comparison issues nothing; the caller may repair what it reports as Missed.
 //
 // A shard needs repair when it has no destination and lists no source, fewer sources than a team, a source that is not in the server
-// list, or a source on an excluded or failed server. What the keys cannot show, a server that is down but not yet excluded, an
-// undesired server, the wiggle, is invisible to it, so the queue's work for those looks spurious.
+// list, or a source on an excluded or failed server. The DD's own view of its servers (failed, wrong configuration, undesired) is an
+// input, because the keys do not show it. Still invisible: a team that breaks the replication policy, and the wiggle, which is not a
+// repair, so the queue's work for a bad team looks spurious.
 namespace ddshadow {
+
+// Servers the DD moves data off for reasons the keys do not show.
+struct ServerConditions {
+	std::set<UID> failed; // no longer holds the data
+	std::set<UID> wrongConfiguration; // holds the data; the team tracker treats its teams as unhealthy
+	std::set<UID> undesired; // holds the data
+};
 
 enum class Kind {
 	Missed, // needs repair in two successive readings, for longer than the DD's grace, and no repair relocation covers it
 	Late, // a repair relocation covers it, but was queued long after the planner first saw the need
-	Spurious, // a repair relocation exists for a range the keys show healthy and not moving in two successive readings
+	Spurious, // a repair relocation held in two successive readings for a range the keys show healthy and not moving in both
 };
 const char* toString(Kind k);
 
 struct Disagreement {
 	Kind kind;
 	KeyRange range;
-	std::string reason; // NoSource, UnderReplicated, UnknownSource, OnExcludedServer, OnFailedServer; Healthy for Spurious
+	std::string reason; // NoSource, UnderReplicated, UnknownSource, OnExcludedServer, OnFailedServer, OnWrongConfiguration,
+	                    // OnUndesiredServer; Healthy for Spurious
 	double ageSeconds = 0; // Missed: since the planner first saw the need; Late: queue time minus that; Spurious: the entry's age
 	int priority = -1;
 	int healthPriority = -1;
@@ -75,20 +84,18 @@ bool isRepairEntry(const QueuedRelocation& e);
 // The Missed needs, fewest live sources first, at most `max`.
 std::vector<Disagreement> repairsToIssue(const Report& report, int max);
 
-// The priority the team tracker gives a team with this many live replicas: by replicas left when fewer than a team, else the
-// undesired-server priority (an excluded source).
-int repairPriority(int liveSources, int expectedTeamSize);
+// The priority the team tracker gives the team of a Missed need: by replicas left when fewer live sources than a team, else
+// unhealthy for a source in the wrong configuration and the undesired-server priority otherwise (an excluded or undesired source).
+int repairPriority(const Disagreement& need, int expectedTeamSize);
 
 class ShadowPlanner {
 public:
-	// `failed` are servers the DD itself considers failed (its failure monitor), which the keys do not show. A source on one needs
-	// repair, reason OnFailedServer.
 	Report update(const ddstate::Snapshot& snapshot,
 	              const std::vector<QueuedRelocation>& queue,
 	              double now,
 	              int expectedTeamSize,
 	              double lateSeconds,
-	              const std::set<UID>& failed = {});
+	              const ServerConditions& conditions = {});
 	void reset();
 
 private:

@@ -6516,15 +6516,24 @@ Future<Void> DDTeamCollection::printSnapshotTeamsInfo() {
 	return DDTeamCollection::printSnapshotTeamsInfo(Reference<DDTeamCollection>::addRef(this));
 }
 
-std::vector<UID> DDTeamCollection::getFailedServers() const {
-	std::vector<UID> failed;
+IDDTeamCollection::ServerConditions DDTeamCollection::getServerConditions() const {
+	ServerConditions conditions;
 	for (auto const& [id, info] : server_info) {
 		ServerStatus const& status = server_status.get(id);
-		if (status.initialized && status.isFailed) {
-			failed.push_back(id);
+		if (!status.initialized) {
+			continue;
+		}
+		if (status.isFailed) {
+			conditions.failed.push_back(id);
+		} else if (status.isWiggling) {
+			continue;
+		} else if (status.isWrongConfiguration) {
+			conditions.wrongConfiguration.push_back(id);
+		} else if (status.isUndesired) {
+			conditions.undesired.push_back(id);
 		}
 	}
-	return failed;
+	return conditions;
 }
 
 void DDTeamCollection::setPeers(std::vector<IDDTeamCollection*> const& peers) {
