@@ -1297,6 +1297,18 @@ public:
 						    .detail("TeamID", team->getTeamID())
 						    .detail("Shards", shards.size());
 
+						// The planner reads these causes from the keys and the server conditions and repairs them itself.
+						// It cannot see a team that breaks the policy, a redundant one or the wiggle, so those stay here.
+						const bool plannerRepairs =
+						    SERVER_KNOBS->DD_PLANNER_OWNS_REPAIR && self->configuration.usableRegions == 1 &&
+						    team->size() > 0 &&
+						    (containsFailed || serversLeft < team->size() ||
+						     ((anyWrongConfiguration || anyUndesired) && !badTeam && !redundantTeam &&
+						      team->getPriority() != SERVER_KNOBS->PRIORITY_PERPETUAL_STORAGE_WIGGLE));
+						if (plannerRepairs) {
+							shards.clear();
+						}
+
 						for (int i = 0; i < shards.size(); i++) {
 							if (retryUnhealthyShards && !submittedShards.insert(shards[i]).second) {
 								continue;

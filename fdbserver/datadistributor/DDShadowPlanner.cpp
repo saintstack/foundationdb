@@ -49,20 +49,24 @@ bool isRepairEntry(const QueuedRelocation& e) {
 	       e.healthPriority != SERVER_KNOBS->PRIORITY_PERPETUAL_STORAGE_WIGGLE;
 }
 
-std::vector<Disagreement> repairsToIssue(const Report& report, int max) {
-	std::vector<Disagreement> missed;
-	for (const Disagreement& d : report.disagreements) {
-		if (d.kind == Kind::Missed) {
-			missed.push_back(d);
+std::vector<Disagreement> repairsToIssue(const Report& report, int max, bool immediate) {
+	std::vector<Disagreement> needs;
+	if (immediate) {
+		needs = report.unattended;
+	} else {
+		for (const Disagreement& d : report.disagreements) {
+			if (d.kind == Kind::Missed) {
+				needs.push_back(d);
+			}
 		}
 	}
-	std::stable_sort(missed.begin(), missed.end(), [](const Disagreement& a, const Disagreement& b) {
+	std::stable_sort(needs.begin(), needs.end(), [](const Disagreement& a, const Disagreement& b) {
 		return a.liveSources < b.liveSources;
 	});
-	if (missed.size() > static_cast<size_t>(std::max(max, 0))) {
-		missed.resize(std::max(max, 0));
+	if (needs.size() > static_cast<size_t>(std::max(max, 0))) {
+		needs.resize(std::max(max, 0));
 	}
-	return missed;
+	return needs;
 }
 
 int repairPriority(const Disagreement& need, int expectedTeamSize) {
@@ -190,15 +194,21 @@ Report ShadowPlanner::update(const ddstate::Snapshot& snapshot,
 	for (const ddstate::ShardView* shard : needing) {
 		const Seen& s = nowSeen[Key(shard->range.begin)];
 		bool covered = false;
+		bool coveredNow = false;
 		double earliest = std::numeric_limits<double>::max();
 		const std::vector<QueuedRelocation>* held[] = { &queue, &previousQueue };
 		for (const std::vector<QueuedRelocation>* q : held) {
 			for (const QueuedRelocation& e : *q) {
 				if (isRepairEntry(e) && intersects(e.keys, shard->range)) {
 					covered = true;
+					coveredNow |= q == &queue;
 					earliest = std::min(earliest, e.startTime);
 				}
 			}
+		}
+		if (!coveredNow) {
+			rep.unattended.push_back(
+			    { Kind::Missed, shard->range, s.reason, now - s.firstSeen, -1, -1, liveSources(*shard) });
 		}
 		if (covered) {
 			rep.attended++;
@@ -287,6 +297,14 @@ TEST_CASE("/fdbserver/DDShadowPlanner/missed") {
 	ASSERT_EQ(first.shards, 4);
 	ASSERT_EQ(first.needRepair, 2);
 	ASSERT_EQ(first.missed, 0); // one reading is not enough
+	// Acting on one reading: both needs are unattended at once, the one with fewer live sources first.
+	std::vector<Disagreement> now = repairsToIssue(first, 10, true);
+	ASSERT_EQ(static_cast<int>(now.size()), 2);
+	ASSERT(now[0].range == KeyRangeRef("c"_sr, "d"_sr) && now[0].liveSources == 1);
+	ASSERT(now[1].range == KeyRangeRef("b"_sr, "c"_sr) && now[1].liveSources == 2);
+	Report covered = ShadowPlanner().update(
+	    snap, { entry("b", "d", SERVER_KNOBS->PRIORITY_TEAM_UNHEALTHY, 99) }, 100, 2, 120);
+	ASSERT(covered.unattended.empty());
 	Report soon = planner.update(snap, {}, 120, 2, 120);
 	ASSERT_EQ(soon.missed, 0); // the DD is given 120 s to react
 	Report later = planner.update(snap, {}, 230, 2, 120);

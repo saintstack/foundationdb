@@ -519,6 +519,8 @@ void ServerKnobs::initialize(Randomize randomize, ClientKnobs* clientKnobs, IsSi
 	init( DD_SHADOW_PLANNER_MAX_EVENTS,                           20 );
 	init( DD_SHADOW_PLANNER_REPAIR,                            false );
 	init( DD_SHADOW_PLANNER_REPAIR_MAX,                         1000 );
+	init( DD_PLANNER_OWNS_REPAIR,                              false );
+	init( DD_PLANNER_WAKE_POLL,                                  1.0 );
 	init( DD_STORAGE_WIGGLE_PAUSE_THRESHOLD,                      10 ); if( randomize && buggify() ) DD_STORAGE_WIGGLE_PAUSE_THRESHOLD = 1000;
 	init( DD_STORAGE_WIGGLE_STUCK_THRESHOLD,                      20 );
 	init( DD_STORAGE_WIGGLE_MIN_SS_AGE_SEC,   isSimulated ? 2 : 35 * 60 * 60 * 24 ); if(randomize && buggify()) DD_STORAGE_WIGGLE_MIN_SS_AGE_SEC = isSimulated ? 0: 120;

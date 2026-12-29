@@ -45,6 +45,7 @@ struct ServerConditions {
 	std::set<UID> failed; // no longer holds the data
 	std::set<UID> wrongConfiguration; // holds the data; the team tracker treats its teams as unhealthy
 	std::set<UID> undesired; // holds the data
+	bool operator==(const ServerConditions&) const = default;
 };
 
 enum class Kind {
@@ -76,13 +77,15 @@ struct Report {
 	int queueEntries = 0;
 	int repairEntries = 0;
 	std::vector<Disagreement> disagreements;
+	// Every need that no repair entry in this reading's queue covers, whatever its age: what to repair when acting on one reading.
+	std::vector<Disagreement> unattended;
 };
 
 // True for a relocation that is a repair: a health priority other than healthy, redundant and wiggle, or the failed-team priority.
 bool isRepairEntry(const QueuedRelocation& e);
 
-// The Missed needs, fewest live sources first, at most `max`.
-std::vector<Disagreement> repairsToIssue(const Report& report, int max);
+// The needs to repair, fewest live sources first, at most `max`: the Missed ones, or with `immediate` every unattended one.
+std::vector<Disagreement> repairsToIssue(const Report& report, int max, bool immediate = false);
 
 // The priority the team tracker gives the team of a Missed need: by replicas left when fewer live sources than a team, else
 // unhealthy for a source in the wrong configuration and the undesired-server priority otherwise (an excluded or undesired source).

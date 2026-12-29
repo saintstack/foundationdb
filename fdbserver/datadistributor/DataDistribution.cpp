@@ -327,32 +327,62 @@ Future<Void> traceExclusionProgress(Database cx, int expectedTeamSize, UID ddId)
 	}
 }
 
+ddshadow::ServerConditions collectServerConditions(const std::vector<Reference<IDDTeamCollection>>& teamCollections) {
+	ddshadow::ServerConditions conditions;
+	for (auto const& collection : teamCollections) {
+		IDDTeamCollection::ServerConditions c = collection->getServerConditions();
+		conditions.failed.insert(c.failed.begin(), c.failed.end());
+		conditions.wrongConfiguration.insert(c.wrongConfiguration.begin(), c.wrongConfiguration.end());
+		conditions.undesired.insert(c.undesired.begin(), c.undesired.end());
+	}
+	return conditions;
+}
+
 // Periodically compares what the placement keys say needs repair with what the relocation queue holds, and traces the differences.
 // With `repair`, it also queues a repair relocation for each Missed need, fewest live sources first, through the same queue as the
-// team trackers, so the queue's own checks and team choice apply. A failed read is traced and tried again, never fatal. Each reading
-// scans every persisted shard.
+// team trackers, so the queue's own checks and team choice apply. With `owns` the team trackers no longer send these repairs:
+// a change in the server conditions starts a reading at once, and every unattended need is queued from that one reading. The
+// interval is then the scrub that catches what no change signalled. A failed read is traced and tried again, never fatal. Each
+// reading scans every persisted shard.
 Future<Void> shadowPlanner(Database cx,
                            Reference<IDDRelocationQueue> queue,
                            std::vector<Reference<IDDTeamCollection>> teamCollections,
                            PromiseStream<RelocateShard> output,
                            bool repair,
+                           bool owns,
                            int expectedTeamSize,
                            UID ddId) {
 	ddshadow::ShadowPlanner planner;
+	if (owns) {
+		// The team trackers hold back the same way after a DD starts, until servers have had time to report.
+		co_await delay(SERVER_KNOBS->INITIAL_FAILURE_REACTION_DELAY);
+	}
+	ddshadow::ServerConditions lastConditions = collectServerConditions(teamCollections);
+	bool scrubDue = !owns;
 	while (true) {
-		co_await delay(SERVER_KNOBS->DD_SHADOW_PLANNER_INTERVAL);
+		double changeSeen = 0;
+		if (owns) {
+			// Count polls rather than compare times: a delay of the remainder to a deadline can be too small to move the clock.
+			const int polls = std::max(
+			    1, static_cast<int>(std::ceil(SERVER_KNOBS->DD_SHADOW_PLANNER_INTERVAL / SERVER_KNOBS->DD_PLANNER_WAKE_POLL)));
+			for (int i = 0; i < polls && !scrubDue; i++) {
+				co_await delay(SERVER_KNOBS->DD_PLANNER_WAKE_POLL);
+				if (!(collectServerConditions(teamCollections) == lastConditions)) {
+					changeSeen = now();
+					break;
+				}
+			}
+			scrubDue = false;
+		} else {
+			co_await delay(SERVER_KNOBS->DD_SHADOW_PLANNER_INTERVAL);
+		}
 		Error err;
 		try {
 			const double scanStart = now();
 			ddstate::Snapshot snapshot = co_await ddstate::readSnapshot(cx);
 			const double scanSeconds = now() - scanStart;
-			ddshadow::ServerConditions conditions;
-			for (auto const& collection : teamCollections) {
-				IDDTeamCollection::ServerConditions c = collection->getServerConditions();
-				conditions.failed.insert(c.failed.begin(), c.failed.end());
-				conditions.wrongConfiguration.insert(c.wrongConfiguration.begin(), c.wrongConfiguration.end());
-				conditions.undesired.insert(c.undesired.begin(), c.undesired.end());
-			}
+			ddshadow::ServerConditions conditions = collectServerConditions(teamCollections);
+			lastConditions = conditions;
 			ddshadow::Report r = planner.update(snapshot,
 			                                    queue->getRelocations(0),
 			                                    now(),
@@ -370,6 +400,7 @@ Future<Void> shadowPlanner(Database cx,
 			    .detail("QueueEntries", r.queueEntries)
 			    .detail("RepairEntries", r.repairEntries)
 			    .detail("ScanSeconds", scanSeconds)
+			    .detail("Wake", changeSeen > 0 ? "Conditions" : "Timer")
 			    .detail("ReadVersionBegin", snapshot.readVersionBegin)
 			    .detail("ReadVersionEnd", snapshot.readVersionEnd);
 			for (int i = 0; i < r.disagreements.size() && i < SERVER_KNOBS->DD_SHADOW_PLANNER_MAX_EVENTS; i++) {
@@ -383,9 +414,11 @@ Future<Void> shadowPlanner(Database cx,
 				    .detail("Priority", d.priority)
 				    .detail("HealthPriority", d.healthPriority);
 			}
+			size_t queued = 0;
 			if (repair) {
 				std::vector<ddshadow::Disagreement> repairs =
-				    ddshadow::repairsToIssue(r, SERVER_KNOBS->DD_SHADOW_PLANNER_REPAIR_MAX);
+				    ddshadow::repairsToIssue(r, SERVER_KNOBS->DD_SHADOW_PLANNER_REPAIR_MAX, owns);
+				queued = repairs.size();
 				for (int i = 0; i < repairs.size(); i++) {
 					const ddshadow::Disagreement& d = repairs[i];
 					RelocateShard rs(d.range,
@@ -408,9 +441,13 @@ Future<Void> shadowPlanner(Database cx,
 					TraceEvent(SevWarn, "DDShadowPlannerRepairs", ddId)
 					    .detail("Queued", repairs.size())
 					    .detail("Missed", r.missed)
-					    .detail("FewestLiveSources", repairs.front().liveSources);
+					    .detail("Unattended", r.unattended.size())
+					    .detail("FewestLiveSources", repairs.front().liveSources)
+					    .detail("SecondsSinceChange", changeSeen > 0 ? now() - changeSeen : -1.0);
 				}
 			}
+			// A full queue or a burst of changes can leave needs for the next reading; do not wait a whole interval for it.
+			scrubDue = owns && r.unattended.size() > queued;
 			continue;
 		} catch (Error& e) {
 			if (e.code() == error_code_actor_cancelled) {
@@ -419,6 +456,11 @@ Future<Void> shadowPlanner(Database cx,
 			err = e;
 		}
 		TraceEvent(SevWarn, "DDShadowPlannerReadFailed", ddId).error(err);
+		if (owns) {
+			// The change that woke this reading is still unrepaired; do not wait for another one.
+			scrubDue = true;
+			co_await delay(SERVER_KNOBS->DD_PLANNER_WAKE_POLL);
+		}
 	}
 }
 
@@ -3578,18 +3620,22 @@ Future<Void> dataDistribution(Reference<DataDistributor> self,
 			                                    &normalDDQueueErrors()));
 
 			actors.push_back(self->context->primaryTeamCollection->printSnapshotTeamsInfo());
-			if (SERVER_KNOBS->DD_SHADOW_PLANNER) {
+			if (SERVER_KNOBS->DD_SHADOW_PLANNER || SERVER_KNOBS->DD_PLANNER_OWNS_REPAIR) {
 				std::vector<Reference<IDDTeamCollection>> observed = { self->context->primaryTeamCollection };
 				if (self->context->remoteTeamCollection.isValid()) {
 					observed.push_back(self->context->remoteTeamCollection);
 				}
 				// A persisted source list spans both regions, so the planner's live-source count cannot see one region short.
-				const bool repair = SERVER_KNOBS->DD_SHADOW_PLANNER_REPAIR && !self->context->remoteTeamCollection.isValid();
+				// The team trackers apply the same single-region condition before they leave repair to the planner.
+				const bool singleRegion = !self->context->remoteTeamCollection.isValid();
+				const bool owns = SERVER_KNOBS->DD_PLANNER_OWNS_REPAIR && singleRegion;
+				const bool repair = (SERVER_KNOBS->DD_SHADOW_PLANNER_REPAIR || owns) && singleRegion;
 				actors.push_back(shadowPlanner(self->txnProcessor->context(),
 				                               self->context->ddQueue,
 				                               observed,
 				                               self->relocationProducer,
 				                               repair,
+				                               owns,
 				                               replicaSize,
 				                               self->ddId));
 			}

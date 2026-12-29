@@ -407,6 +407,8 @@ public:
 	int DD_SHADOW_PLANNER_MAX_EVENTS; // most disagreements traced per reading
 	bool DD_SHADOW_PLANNER_REPAIR; // with DD_SHADOW_PLANNER, queue a repair relocation for each Missed need, fewest live sources first
 	int DD_SHADOW_PLANNER_REPAIR_MAX; // most repair relocations queued per reading
+	bool DD_PLANNER_OWNS_REPAIR; // the planner queues repairs for failed, excluded, wrong-configuration and undesired servers as soon as it reads them, and the team trackers stop sending those; bad, redundant and wiggling teams stay with the trackers. Single region only
+	double DD_PLANNER_WAKE_POLL; // with DD_PLANNER_OWNS_REPAIR, seconds between checks of the team collections' server conditions; a change starts a reading at once
 	int DD_STORAGE_WIGGLE_PAUSE_THRESHOLD; // How many unhealthy relocations are ongoing will pause storage wiggle
 	int DD_STORAGE_WIGGLE_STUCK_THRESHOLD; // How many times bestTeamStuck accumulate will pause storage wiggle
 	int64_t
